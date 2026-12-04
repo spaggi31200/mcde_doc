@@ -6,7 +6,7 @@
 
 
 
-@author: Stefano Paggi
+@author: Stefano Paggi (stefanopaggi@ymail.com)
 """
 import numpy as np
 import scipy.linalg
@@ -203,10 +203,10 @@ class MCDE():
     def __init__(self,nBas,nO,moEn,erimo,verbose=0):
        
         
-        self.starttime=time.perf_counter()
-        self.intermediatetime=self.starttime
+        self.starttime=time.perf_counter() # start time of MCDE object initialization
+        self.intermediatetime=self.starttime # intermediate time will be changed on all self.timed callups
         
-        self.verbose=verbose
+        self.verbose=verbose # verbosity level
         
         self.verbose1("_________________________")
         self.verbose1(" _      ____  ____  _____")
@@ -214,7 +214,7 @@ class MCDE():
         self.verbose1("| |\\/|||  /  | | \\||  \\  ")
         self.verbose1("| |  |||  \\__| |_/||  /_ ")
         self.verbose1("\\_/  \\|\\____/\\____/\\____\\")
-        self.verbose1("      v2409                 ")
+        self.verbose1("      v3120                 ")
         self.verbose1("_________________________")
 
         
@@ -242,20 +242,20 @@ class MCDE():
         self.kernel_run=False # did you run the kernel?
         
         #self.mo_coeff = mocoeff
-        self.mo_en = moEn
-        self.eri_mo = erimo
-        self.eri_mo_gabi =self.eri_mo.transpose((0,2,3,1))
-        self.eri_mo_W = None
-        self.eri_mo_gabi_W=None
+        self.mo_en = moEn # molecular energies from noninteracting starting point
+        self.eri_mo = erimo # two-electron integrals from noninteracting starting point
+        self.eri_mo_gabi =self.eri_mo.transpose((0,2,3,1)) # two-electron integrals from noninteracting starting point in internal notation
+        self.eri_mo_W = None # two-electron integrals of screened Coulomb potential W from noninteracting starting point
+        self.eri_mo_gabi_W=None # two-electron integrals of screened Coulomb potential W from noninteracting starting point in internal notation
         if self.eri_mo_W is not None:
             self.eri_mo_gabi_W=self.eri_mo_W.transpose((0,2,3,1))
-        self.nO = nO
-        self.nBas = nBas
-        self.nV= nBas-nO
+        self.nO = nO # number of occupied spatial orbitals
+        self.nBas = nBas # number of spatial orbitals
+        self.nV= nBas-nO # number of virtual spatial orbitals
         
         estimate=int(2*int(self.nV*self.nO*(self.nO+1)/2+self.nO*self.nV*(self.nV+1)/2)-2*self.nO*self.nV+self.nBas)
         
-        self.estimate_spin_opt_ham = estimate
+        self.estimate_spin_opt_ham = estimate # estimation of size of the spin-adapted effective Hamiltonian
         
         self.verbose2("Estimated size of spin Opt Hamiltonian basis: " + str(estimate))
         
@@ -265,18 +265,22 @@ class MCDE():
         
         self.iterations=max(int(estimate*.75),100) #lanczos iterations
         
-        self.compare=[]
-        self.compareshoulder=[]
+        self.compare=[] # 
+        self.compareshoulder=[] #
         
     
     # cut corners everywhere
     def sparkurs(self):
+        """
+        Calling this function shuts of the exact Diagonalization, puts the datatype of floats to 32 bits,
+        and does the spin-adapted effective Hamiltonian.
+        Thus the calculation of the effective Hamiltonian gets fast.
+        """
         self.exactDiag=False
         self.data_type_sparse=np.float32
         self.do_sparse=True
-    
-    def kernel(self):
-        
+
+    def status(self):
         self.verbose2("kernel start")
         self.verbose2(f"MCDE? {self.mcde}") # compute MCDE calculation
         self.verbose2(f"Second Born? {self.secondBorn}") # compute SB calculation
@@ -306,155 +310,7 @@ class MCDE():
         if self.do_sparse:
             self.verbose3(f"Sparse tolerance: {self.sparse_tol}")
             self.verbose3(f"sparse matrix datatype: {self.data_type_sparse}")
-            
-        if not self.do_sparse:    
-            self.vout=self.vbar()
-        self.nspace = self.g03spaceSelection()
-        secondBorn=self.secondBorn
-        calcMCDE=self.mcde
-        full = self.fullCalculation
-        exactdiag=self.exactDiag
-        lanczos=self.lanczos
-        spinOptimized=self.spinOptimized
         
-        if full:
-            self.sigma3s=self.sigma3shoulder()
-            self.HeffSBmat=self.createSecondBornEffectiveHam()
-            if calcMCDE:
-                self.sigma3=self.g3sigma()
-                # sets self.HeffMCDEmat
-                self.HeffMCDE()
-                if exactdiag:
-                    self.HeffMCDEExactDiagEvals,self.HeffMCDEExactDiagEvecs=self.exactDiagonalization(self.HeffMCDEmat)
-                if lanczos:
-                    self.HeffMCDEAcoeff,self.HeffMCDEBcoeff=self.LanczosAlgorithm(self.HeffMCDEmat,self.nBas*2)
-            if secondBorn:
-                self.HeffSecondBorn()
-                if exactdiag:
-                    self.HeffSBxactDiagEvals,self.HeffSBxactDiagEvecs=self.exactDiagonalization(self.HeffSBmat)
-                if lanczos:
-                    self.HeffSBAcoeff,self.HeffSBBcoeff=self.LanczosAlgorithm(self.HeffSBmat,self.nBas*2)
-        
-        #spin free variant
-        if spinOptimized:
-            if not self.do_sparse:
-                if secondBorn:
-                    self.HeffMCDESpinAdaptmat,self.HeffSBSpinAdaptmat=self.spinAdaptedMCDE(secondBorn)
-                    if exactdiag:
-                        self.HeffMCDESpinAdaptExactDiagEvals,self.HeffMCDESpinAdaptExactDiagEvecs=self.exactDiagonalization(self.HeffMCDESpinAdaptmat)
-                        self.HeffSBSpinAdaptExactDiagEvals,self.HeffSBSpinAdaptExactDiagEvecs=self.exactDiagonalization(self.HeffSBSpinAdaptmat)
-                    if lanczos:
-                        self.HeffMCDESpinAdaptAcoeff,self.HeffMCDESpinAdaptBcoeff=self.LanczosAlgorithm(self.HeffMCDESpinAdaptmat,self.nBas)
-                        self.HeffSBSpinAdaptAcoeff,self.HeffSBSpinAdaptBcoeff=self.LanczosAlgorithm(self.HeffSBSpinAdaptmat,self.nBas)
-                else:
-                    self.HeffMCDESpinAdaptmat=self.spinAdaptedMCDE(secondBorn)
-                    if exactdiag:
-                        self.HeffMCDESpinAdaptExactDiagEvals,self.HeffMCDESpinAdaptExactDiagEvecs=self.exactDiagonalization(self.HeffMCDESpinAdaptmat)
-                    if lanczos:
-                        self.HeffMCDESpinAdaptAcoeff,self.HeffMCDESpinAdaptBcoeff=self.LanczosAlgorithm(self.HeffMCDESpinAdaptmat,self.nBas)
-            else:
-                if secondBorn and calcMCDE:
-                    self.HeffMCDESpinAdaptSparsemat,self.HeffSBSpinAdaptSparsemat=self.spinAdaptedMCDESparse(secondBorn)
-                    if exactdiag:
-                        self.HeffMCDESpinAdaptSparseEvals,self.HeffMCDESpinAdaptSparseEvecs=self.exactDiagonalizationSparse(self.HeffMCDESpinAdaptSparsemat)
-                        self.HeffSBSpinAdaptSparseEvals,self.HeffSBSpinAdaptSparseEvecs=self.exactDiagonalizationSparse(self.HeffSBSpinAdaptSparsemat)
-                elif secondBorn and not calcMCDE:
-                    self.HeffSBSpinAdaptSparsemat=self.spinAdaptedMCDESparse(secondBorn)
-                    if exactdiag:                    
-                        self.HeffSBSpinAdaptSparseEvals,self.HeffSBSpinAdaptSparseEvecs=self.exactDiagonalizationSparse(self.HeffSBSpinAdaptSparsemat)
-                elif calcMCDE and not secondBorn:
-                    self.HeffMCDESpinAdaptSparsemat=self.spinAdaptedMCDESparse(secondBorn)
-                    if exactdiag:
-                        self.HeffMCDESpinAdaptSparseEvals,self.HeffMCDESpinAdaptSparseEvecs=self.exactDiagonalizationSparse(self.HeffMCDESpinAdaptSparsemat)
-        self.kernel_run=True
-        self.timed("kernel end", 2)
-        self.verbose1("_________________________")
-        self.verbose1("_________________________")
-            
-        
-        
-    
-        
-        # self.heff_evals,self.heff_evecs,self.heff_sigma3Shoulder,self.heff_sigma3Body=self.Heff()
-        
-        # if secondBorn:
-        #     self.heff,self.heffSB=self.spinTransformedMCDE(secondBorn=True)
-        #     if self.lanczos:
-        #         self.a_coeff_SB,self.b_coeff_SB=self.LanczosAlgorithm(self.heffSB)
-        #     else:
-        #         self.heff_evals_SB,self.heff_evecs_SB=self.AuxillaryFunctions.eig(self.heffSB)
-        #         self.heff_evals_SB=np.where(np.abs(self.heff_evals_SB) < self.zero_tol_evals, 0.0, self.heff_evals_SB)
-        #         self.sigma3s=self.sigma3shoulder()
-        #         self.heffFull_evals_SB,self.heffFull_evecs_SB=self.HeffSB()
-        
-            
-        
-    
-    # return eigenvectors and Hamiltonians based on parameters
-    def result(self):
-        if not self.kernel_run:
-            raise ValueError("kernel() not run")
-        secondBorn=self.secondBorn
-        calcMCDE=self.mcde
-        full = self.fullCalculation
-        exactdiag=self.exactDiag
-        lanczos=self.lanczos
-        spinOptimized=self.spinOptimized
-        
-        if full:
-            if calcMCDE and secondBorn:
-                if exactdiag and lanczos:
-                    return self.HeffMCDEExactDiagEvals,self.HeffMCDEExactDiagEvecs,self.HeffSBxactDiagEvals,self.HeffSBxactDiagEvecs,self.HeffMCDEAcoeff,self.HeffMCDEBcoeff,self.HeffSBAcoeff,self.HeffSBBcoeff,self.HeffMCDEmat,self.HeffSBmat
-                if exactdiag:
-                    return self.HeffMCDEExactDiagEvals,self.HeffMCDEExactDiagEvecs,self.HeffSBxactDiagEvals,self.HeffSBxactDiagEvecs,self.HeffMCDEmat,self.HeffSBmat
-                if lanczos:
-                    return self.HeffMCDEAcoeff,self.HeffMCDEBcoeff,self.HeffSBAcoeff,self.HeffSBBcoeff,self.HeffMCDEmat,self.HeffSBmat
-                return self.HeffMCDEmat,self.HeffSBmat
-            if calcMCDE:
-                if exactdiag and lanczos:
-                    return self.HeffMCDEExactDiagEvals,self.HeffMCDEExactDiagEvecs,self.HeffMCDEAcoeff,self.HeffMCDEBcoeff,self.HeffMCDEmat
-                if exactdiag:
-                    return self.HeffMCDEExactDiagEvals,self.HeffMCDEExactDiagEvecs,self.HeffMCDEmat
-                if lanczos:
-                    return self.HeffMCDEAcoeff,self.HeffMCDEBcoeff,self.HeffMCDEmat
-                return self.HeffMCDEmat
-            if secondBorn:
-                if exactdiag and lanczos:
-                    return self.HeffSBxactDiagEvals,self.HeffSBxactDiagEvecs,self.HeffSBAcoeff,self.HeffSBBcoeff,self.HeffSBmat
-                if exactdiag:
-                    return self.HeffSBxactDiagEvals,self.HeffSBxactDiagEvecs,self.HeffSBmat
-                if lanczos:
-                    return self.HeffSBAcoeff,self.HeffSBBcoeff,self.HeffSBmat
-                return self.HeffSBmat
-        
-        #spin free variant
-        if spinOptimized:
-            if not self.do_sparse:
-                if secondBorn:
-                    if exactdiag:
-                        return self.HeffMCDESpinAdaptExactDiagEvals,self.HeffMCDESpinAdaptExactDiagEvecs,self.HeffSBSpinAdaptExactDiagEvals,self.HeffSBSpinAdaptExactDiagEvecs,self.HeffMCDESpinAdaptmat,self.HeffSBSpinAdaptmat
-                    if lanczos:
-                        return self.HeffMCDESpinAdaptAcoeff,self.HeffMCDESpinAdaptBcoeff,self.HeffSBSpinAdaptAcoeff,self.HeffSBSpinAdaptBcoeff,self.HeffMCDESpinAdaptmat,self.HeffSBSpinAdaptmat
-                    return self.HeffMCDESpinAdaptmat,self.HeffSBSpinAdaptmat
-                if calcMCDE:
-                    if exactdiag:
-                        return self.HeffMCDESpinAdaptExactDiagEvals,self.HeffMCDESpinAdaptExactDiagEvecs,self.HeffMCDESpinAdaptmat
-                    if lanczos:
-                        return self.HeffMCDESpinAdaptAcoeff,self.HeffMCDESpinAdaptBcoeff,self.HeffMCDESpinAdaptmat
-                    return self.HeffMCDESpinAdaptmat
-            else:
-                if secondBorn and calcMCDE:
-                    if exactdiag:
-                        return self.HeffMCDESpinAdaptSparseEvals,self.HeffMCDESpinAdaptSparseEvecs,self.HeffSBSpinAdaptSparseEvals,self.HeffSBSpinAdaptSparseEvecs,self.HeffMCDESpinAdaptSparsemat,self.HeffSBSpinAdaptSparsemat
-                    return self.HeffMCDESpinAdaptSparsemat,self.HeffSBSpinAdaptSparsemat
-                if calcMCDE and not secondBorn:
-                    if exactdiag:
-                        return self.HeffMCDESpinAdaptSparseEvals,self.HeffMCDESpinAdaptSparseEvecs,self.HeffMCDESpinAdaptSparsemat
-                    return self.HeffMCDESpinAdaptSparsemat
-                if secondBorn and not calcMCDE:
-                    if exactdiag:
-                        return self.HeffSBSpinAdaptSparseEvals,self.HeffSBSpinAdaptSparseEvecs,self.HeffSBSpinAdaptSparsemat
-                    return self.HeffSBSpinAdaptSparsemat
                 
     def saveMCDE(self,filename=None):
         """
@@ -2048,6 +1904,7 @@ class MCDE():
             -spinAdaptedMCDESparseOrig :
             Slow sparse spin-adapted MCDE Hamiltonian construction.
         """
+        self.status()
         self.verbose3("Spin transformed MCDE")
         self.verbose3("Second Born? "+str(secondBorn))
         
@@ -2778,6 +2635,7 @@ class MCDE():
             -spinAdaptedMCDESparseOrig :
             Slow sparse spin-adapted MCDE Hamiltonian construction.
         """
+        self.status()
         self.verbose3("Spin transformed MCDE sparse")
         self.verbose3("Second Born? "+str(secondBorn))
         
@@ -2962,6 +2820,7 @@ class MCDE():
             -spinAdaptedMCDESparseOrig :
             Slow sparse spin-adapted MCDE Hamiltonian construction.
         """
+        self.status()
         self.verbose3("Spin transformed MCDE sparse")
         self.verbose3("Second Born? "+str(secondBorn))
         
@@ -3292,7 +3151,7 @@ class MCDE():
             -spinAdaptedMCDESparseOrig :
             Slow sparse spin-adapted MCDE Hamiltonian construction.
         """
-
+        self.status()
         self.verbose3("Spin transformed MCDE sparse")
         self.verbose3("Second Born? "+str(secondBorn))
         
@@ -3644,7 +3503,7 @@ class MCDE():
             -spinAdaptedMCDESparseOrig :
             Sparse spin-adapted MCDE Hamiltonian construction.
         """
-
+        self.status()
         
         self.verbose3("Spin transformed MCDE sparse")
         self.verbose3("Second Born? "+str(secondBorn))
@@ -3844,6 +3703,7 @@ class MCDE():
             Parallelized verson of dense spin-adapted MCDE implementation.
         """
         # is W defined?
+        self.status()
         if self.eri_mo_gabi_W is None:
             self.verbose1("No W defined, proceed with unscreened V.")
             return self.spinAdaptedMCDESparse(secondBorn)

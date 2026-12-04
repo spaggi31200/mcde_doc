@@ -1,0 +1,6 @@
+spaggi@Ryzen2025Debian:~/Documents/documentation_mcde/mcde_doc/docs$ ls
+about.md~  example1.md   index0.md    mathjax.js
+api.md     example1.md~  index.md     mathjax.js~
+api.md~    img           javascripts
+spaggi@Ryzen2025Debian:~/Documents/documentation_mcde/mcde_doc/docs$ rm example1*
+spaggi@Ryzen2025Debian:~/Documents/documentation_mcde/mcde_doc/docs$ 

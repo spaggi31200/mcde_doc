@@ -39,3 +39,8 @@ extra_javascript:
 nav:
   - About: index.md
   - Documentation: api.md
+  - Tutorial:
+    - Setting up MCDE: example1.md
+    - Spectral data: spectraldata.md
+    - Peak assignment preprocessing: peakassignpreprocess.md
+    - Peak assignment postprocessing: mathematicapeakassign.md
