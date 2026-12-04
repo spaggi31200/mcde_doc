@@ -41,6 +41,9 @@ nav:
   - Documentation: api.md
   - Tutorial:
     - Setting up MCDE: example1.md
+    - Spin-adapted Hamiltonian: examplesa.md
+    - Full effective Hamiltonian: examplefull.md
+    - Saving/Loading MCDE: saveload.md
     - Spectral data: spectraldata.md
     - Peak assignment preprocessing: peakassignpreprocess.md
     - Peak assignment postprocessing: mathematicapeakassign.md

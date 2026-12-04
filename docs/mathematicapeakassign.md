@@ -1,6 +1,6 @@
 # Peak assignment postprocessing
 
-Once the MCDE algorithm has produced the spectra file for the lower basis set and higher basis set, as well as created the adjacent peak assignment files, it is possible to run a code which searches for peaks over the two basis sets of similar composition, and tries to extrapolate them to the full basis set according to van Setten, Weigend, Evers. JCTC 9, 232 (2013).
+Once the MCDE algorithm has produced the spectra file for the lower basis set and higher basis set, as well as created the adjacent peak assignment files, it is possible to run a code which searches for peaks over the two basis sets of similar composition, and tries to extrapolate them to the full basis set according to [van Setten, Weigend, Evers. JCTC 9, 232 (2013)](https://pubs.acs.org/jctcce/article-abstract/9/1/232/1618622/The-GW-Method-for-Quantum-Chemistry-Applications?redirectedFrom=fulltext).
 
 This time the code requires the Wolfram Mathematica 15.0 suite to work (we cannot guarantee it will work for older versions). A python version is being developed.
 

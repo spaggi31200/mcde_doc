@@ -3,10 +3,36 @@
 """
 (3,1)-MCDE code.
 
-
+The following class contains functionalities
+to calculate the (3,1)-MCDE effective Hamiltonian,
+both as a full Hamiltonian, as well as an effective Hamiltonian. The possibility to save and load instances of the class are included too, as well as creation of spectral data, and the creation of peak assignment data.
 
 
 @author: Stefano Paggi (stefanopaggi@ymail.com)
+
+For full documentation visit: https://spaggi31200.github.io/mcde_doc/
+
+MIT License
+
+Copyright (c) 2026 spaggi31200
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 """
 import numpy as np
 import scipy.linalg
@@ -23,68 +49,82 @@ import os
 
 class MCDE():
     """
-        Attributes:
-            zero_tol : float
-                Threshold below which matrix elements in the effective Hamiltonian
-                are treated as zero.
-            
-            zero_tol_evals : float
-                Threshold below which eigenvalues are treated as zero.
-            
-            lanczos_tol : float
-                Convergence tolerance for the Lanczos algorithm.
-            
-            remove_single_values : bool
-                If ``True``, isolated diagonal elements are removed from the
-                effective Hamiltonian.
-            
-            lanczos : bool
-                If ``True``, use the Lanczos algorithm for diagonalization.
-            
-            exactDiag : bool
-                If ``True``, perform exact diagonalization.
-            
-            spinOptimized : bool
-                If ``True``, perform a spin-optimized calculation.
-            
-            fullCalculation : bool
-                If ``True``, construct the full double-basis Hamiltonian.
-            
-            secondBorn : bool
-                If ``True``, perform a Second-Born calculation.
-            
-            mcde : bool
-                If ``True``, perform an MCDE calculation.
-            
-            do_sparse : bool
-                If ``True``, force the use of sparse matrix methods.
-            
-            do_auto_sparse : bool
-                If ``True``, automatically switch to the sparse implementation
-                when the basis size exceeds ``do_auto_sparse_basis_threshold``.
-            
-            do_auto_sparse_basis_threshold : int
-                Basis-size threshold above which the sparse implementation is
-                automatically selected when ``do_auto_sparse`` is enabled.
-            
-            data_type_sparse : numpy.dtype
-                Numerical precision used for sparse matrix calculations.
-            
-            reduce_evecs_to_1body : bool
-                If ``True``, discard the three-particle component of the
-                eigenvectors after diagonalization, retaining only the
-                one-particle contribution.
-            
-            sparse_tol : float
-                Threshold below which matrix elements are omitted during sparse
-                effective Hamiltonian construction.
-            
-            shift_virtual_energy : float
-                Energy shift applied to virtual orbitals in the three-particle
-                block of the effective Hamiltonian.
-            
-            kernel_run : bool
-                Indicates whether the kernel calculation has been executed.
+    Main class for (3,1)-MCDE calculations.
+    
+    Parameters:
+       nBas:
+         number of spatial orbitals (int)
+       nO:
+         number of occupied spatial orbitals (int)
+       erimo:
+         two-electron repulsion integrals in molecular orbital basis (np.array)
+       verbose:
+         verbosity, standard is 0 (int)
+
+    
+    
+    Attributes:
+       zero_tol : float
+           Threshold below which matrix elements in the effective Hamiltonian
+           are treated as zero.
+
+       zero_tol_evals : float
+           Threshold below which eigenvalues are treated as zero.
+
+       lanczos_tol : float
+           Convergence tolerance for the Lanczos algorithm.
+
+       remove_single_values : bool
+           If ``True``, isolated diagonal elements are removed from the
+           effective Hamiltonian.
+
+       lanczos : bool
+           If ``True``, use the Lanczos algorithm for diagonalization.
+
+       exactDiag : bool
+           If ``True``, perform exact diagonalization.
+
+       spinOptimized : bool
+           If ``True``, perform a spin-optimized calculation.
+
+       fullCalculation : bool
+           If ``True``, construct the full double-basis Hamiltonian.
+
+       secondBorn : bool
+           If ``True``, perform a Second-Born calculation.
+
+       mcde : bool
+           If ``True``, perform an MCDE calculation.
+
+       do_sparse : bool
+           If ``True``, force the use of sparse matrix methods.
+
+       do_auto_sparse : bool
+           If ``True``, automatically switch to the sparse implementation
+           when the basis size exceeds ``do_auto_sparse_basis_threshold``.
+
+       do_auto_sparse_basis_threshold : int
+           Basis-size threshold above which the sparse implementation is
+           automatically selected when ``do_auto_sparse`` is enabled.
+
+       data_type_sparse : numpy.dtype
+           Numerical precision used for sparse matrix calculations.
+
+       reduce_evecs_to_1body : bool
+           If ``True``, discard the three-particle component of the
+           eigenvectors after diagonalization, retaining only the
+           one-particle contribution.
+
+       sparse_tol : float
+           Threshold below which matrix elements are omitted during sparse
+           effective Hamiltonian construction.
+
+       shift_virtual_energy : float
+           Energy shift applied to virtual orbitals in the three-particle
+           block of the effective Hamiltonian.
+
+       kernel_run : bool
+           Indicates whether the kernel calculation has been executed.
 
     """
     # object saving the three and one body part of matrix
@@ -329,7 +369,7 @@ class MCDE():
            None
              
         Notes:
-           Usage: `MCDE2409_parallel.MCDE.saveMCDE(filename)`.
+           Usage: `MCDE31.MCDE.saveMCDE(filename)`.
         
         See Also:
             -loadMCDE:
@@ -358,7 +398,7 @@ class MCDE():
              MCDE class.
 
         Notes:
-           Usage: `object = MCDE2409_parallel.MCDE.loadMCDE(filename)`.
+           Usage: `object = MCDE31.MCDE.loadMCDE(filename)`.
         
         See Also:
             -saveMCDE:
