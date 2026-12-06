@@ -18,10 +18,61 @@ eb,evb=np.linalg.eigh(cb)
 
 ## <a id="lanczos"></a> Haydock-Lanczos
 
-If the effective Hamiltonian matrix is to big, one can use the Haydock-Lanczos algorithm.
+If the effective Hamiltonian matrix is too big, one can use the Haydock-Lanczos algorithm.
+
+A Lanczos recursion started from a vector $\psi_0$ gives one diagonal element of the Green's function,
+$-\frac{1}{\pi}\mathrm{Im}\langle\psi_0|G(z)|\psi_0\rangle$, as a continued fraction. The one-particle spectral function
+$A(\omega)=\sum_i A_{ii}(\omega)$ therefore needs one recursion per one-particle state $|i\rangle$, or a block recursion
+started from all of them. `LanczosSpectrum` does this and sums the results:
 
 ```python
-# cb is the effective Hamiltonian and gnew the MCDE object
-ac,bc,lv=gnew.LanczosAlgorithmSparse(cb,nBas,returnLanczosVectors=True)
+# cb is the effective Hamiltonian (sparse or dense), gnew the MCDE object, nBas the number of one-particle states
+import numpy as np
+omega = np.linspace(-3.5, 0.0, 4000)
+eta = 0.002
+spec, diag = gnew.LanczosSpectrum(cb, nBas, omega, eta, returnDiagonal=True)
+# spec[:,0] = omega, spec[:,1] = A(omega); diag[i] = A_ii(omega)
+```
+
+With converged recursions the result agrees with the spectrum from [direct diagonalization](#fulldiag) (`MCDE.AA_vectorized`).
+Each $A_{ii}$ is normalized to 1, so $\int A(\omega)\,d\omega = $ `nBas`.
+
+### How it works
+
+1. **Coupled blocks.** The sparsity graph of the matrix is split into connected components. States in different components
+   are never coupled (for Ne: gerade and ungerade orbitals), and three-particle states that no orbital can reach are dropped.
+   Each component is treated with its own, smaller matrix. A float32 matrix (as produced with `sparkurs`) is converted
+   once to float64; otherwise it would be converted again in every product.
+2. **Block method** (`method="block"`): one block Lanczos recursion per component, started from all its one-particle states
+   at once (`LanczosBlock`), until the Krylov space is exhausted. Sparse products and reorthogonalization act on blocks of
+   vectors (BLAS-3). The Lanczos vectors are kept: memory about `8*dim**2` bytes for a component of dimension `dim`.
+3. **Chain method** (`method="chains"`): one Lanczos chain per one-particle state. A chain stops when its spectrum on the
+   `omega` grid has converged (`convergenceTol`, default `1e-8` relative to the maximum, checked every `checkEvery=100` steps),
+   when the residual is below `lanczos_tol`, or after `iterations` steps. With `orthogonalize=False` no
+   reorthogonalization is done: memory O(dim) per chain and several times faster per step, but more steps may be needed
+   (raise `gnew.iterations` accordingly).
+4. `method="auto"` (default) uses the block method for components up to `blockMaxDim=20000` and chains above.
+
+For Ne/aug-cc-pVTZ (dimension 9886) all variants agree with exact diagonalization to about 1e-11 (relative to the
+largest peak, $\eta$ = 0.002 Ha).
+
+**Symmetry.** With `method="chains"`, symmetry-equivalent orbitals give identical chains. One can run one representative of
+each set and give its multiplicity as a weight (only for orbitals equivalent by symmetry, not accidentally degenerate ones):
+
+```python
+spec = gnew.LanczosSpectrum(cb, nBas, omega, eta, method="chains", indices=[0, 1, 2, 5], weights=[1, 1, 3, 3])
+```
+
+**Single chains and block recursions.** The coefficients are available directly:
+
+```python
+ac, bc, lv = gnew.LanczosAlgorithmSparse(cb, nBas, returnLanczosVectors=True, start=i)   # chain from |i>
+A_ii = gnew.AA_Lanczos(omega, eta, ac, bc)
+
+Ab, Bb, lv = gnew.LanczosBlock(cb, starts=range(nBas), returnLanczosVectors=True)
+A_diag = gnew.AA_BlockLanczos(omega, eta, Ab, Bb)       # column j: A_jj
+T = gnew.blockTridiagonal(Ab, Bb)                        # eigenvectors t of T give lv.T @ t (Eq. 14)
 ```
 `ac` is the diagonal of the tridiagonal Lanczos-matrix, `bc` are the off-diagonal terms, and `lv` are the Lanczos vectors in row format.
+Without `start`, a chain starts from the uniform vector $N^{-1/2}\sum_i|i\rangle$ (the behaviour of earlier versions), which gives
+$N^{-1}\sum_{ij}G_{ij}$: it contains off-diagonal elements, depends on the arbitrary signs of the orbitals and is not the spectral function. A warning is issued in that case.
