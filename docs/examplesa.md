@@ -37,7 +37,7 @@ gnewb = MCDE31.MCDE(nBas, nO, mo_en, eri_mo, verbose=3)
 gnewb.sparkurs()
 gnewb.nspace = gnewb.g03spaceSelection()
 
-spec = gnewb.spectralFunction(omega, eta)  # default: matrix-free
+spec = gnewb.spectralFunction(omega, eta, matrixFree=True)
 
 # equivalently, step by step
 op = gnewb.spinAdaptedMCDEOperator()       # nothing is built; seconds, little memory

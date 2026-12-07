@@ -62,7 +62,11 @@ e2, v2 = np.linalg.eigh(Hsb)
 A_sb_exact = MCDE.AA_vectorized(omega, eta, e2, v2, n)[:, 1]
 g.shift_virtual_energy = 0.0
 
-# the default entry point: matrix-free (default) and stored, MCDE and second Born
+# the default entry point: stored (default) and matrix-free, MCDE and second Born
+g.iterations = 4 * Hs.shape[0]
+A_def, H_def = g.spectralFunction(omega, eta, returnHamiltonian=True)
+assert not isinstance(H_def, MCDEOperator) and np.abs(H_def.toarray() - Hs).max() < 1e-12
+print("spectralFunction default uses the stored matrix of spinAdaptedMCDESparse")
 for mf in (True, False):
     A = g.spectralFunction(omega, eta, matrixFree=mf)[:, 1]
     err = np.abs(A - A_exact).max() / A_exact.max()
@@ -80,7 +84,7 @@ g.shift_virtual_energy = 0.0
 g.iterations = 20
 with warnings.catch_warnings(record=True) as w:
     warnings.simplefilter("always")
-    g.spectralFunction(omega, eta, orthogonalize=False, checkEvery=5)
+    g.spectralFunction(omega, eta, matrixFree=True, orthogonalize=False, checkEvery=5)
     assert any("before its spectrum converged" in str(x.message) for x in w)
 print("unconverged chains are reported")
 print("ALL TESTS PASSED")

@@ -4520,27 +4520,30 @@ class MCDE():
                 T[off[k - 1]:off[k], off[k]:off[k + 1]] = B.T
         return T
 
-    def spectralFunction(self,omega_array,eta,matrixFree=True,secondBorn=False,returnHamiltonian=False,**kwargs):
+    def spectralFunction(self,omega_array,eta,matrixFree=False,secondBorn=False,returnHamiltonian=False,**kwargs):
         """
         One-particle spectral function $A(\\omega)=\\sum_i A_{ii}(\\omega)$ (Eqs. (11) and (13)) of the spin-adapted
         effective Hamiltonian: the default way to compute a spectrum.
 
-        By default the Hamiltonian is not built: the matrix-free operator (`spinAdaptedMCDEOperator`) supplies the
-        products H @ x, and every A_ii comes from its own Lanczos chain (`LanczosSpectrum`, method "chains", stopped when the
-        spectrum on `omega_array` has converged; no reorthogonalization above dimension 5000). With `matrixFree=False`
-        the stored sparse matrix of `spinAdaptedMCDESparse` is used instead (needed e.g. for full diagonalization).
-        The three-particle space is `self.nspace` (default: `g03spaceSelection()`).
+        By default the stored sparse matrix is built (`spinAdaptedMCDESparse`, or `spinAdaptedMCDESparseOrig` for
+        second Born) and the spectrum is computed with `LanczosSpectrum` (method "auto": block Lanczos per coupled
+        block, chains for very large blocks). With `returnHamiltonian=True` the matrix is returned as well, e.g. for
+        full diagonalization and peak assignment.
+        With `matrixFree=True` the Hamiltonian is not built: the matrix-free operator (`spinAdaptedMCDEOperator`)
+        supplies the products H @ x, and every A_ii comes from its own Lanczos chain (stopped when the spectrum on
+        `omega_array` has converged; no reorthogonalization above dimension 5000). This needs far less memory and
+        allows larger basis sets. The three-particle space is `self.nspace` (default: `g03spaceSelection()`).
 
         Parameters:
             omega_array : energies (shape: (K,))
             eta         : Lorentzian broadening (float)
-            matrixFree  : use the matrix-free operator (True, default) or the stored matrix (False):
-                          `spinAdaptedMCDESparse`, or `spinAdaptedMCDESparseOrig` for second Born (bool)
+            matrixFree  : use the stored matrix (False, default): `spinAdaptedMCDESparse`, or
+                          `spinAdaptedMCDESparseOrig` for second Born; or the matrix-free operator (True) (bool)
             secondBorn  : second-Born instead of MCDE effective Hamiltonian (bool)
             returnHamiltonian : also return the operator or matrix that was used (bool)
             **kwargs    : passed to `LanczosSpectrum` (e.g. returnDiagonal, convergenceTol, orthogonalize, method,
-                          indices, weights). Defaults here: method="chains"; reorthogonalization only for dimensions
-                          up to 5000 (cheap, and the chains then end exactly), none above.
+                          indices, weights). Matrix-free defaults: method="chains"; reorthogonalization only for
+                          dimensions up to 5000 (cheap, and the chains then end exactly), none above.
 
         Returns:
             A(omega_array) : array (omega, A) of shape (K, 2) (and the diagonal elements if returnDiagonal=True)
@@ -4560,8 +4563,9 @@ class MCDE():
                 self.mcde = mcde_flag
         else:
             H = self.spinAdaptedMCDESparse(False)
-        kwargs.setdefault("method", "chains")
-        kwargs.setdefault("orthogonalize", H.shape[0] <= 5000)   # small: exact termination; large: no reorth.
+        if matrixFree:
+            kwargs.setdefault("method", "chains")
+            kwargs.setdefault("orthogonalize", H.shape[0] <= 5000)   # small: exact termination; large: no reorth.
         result = self.LanczosSpectrum(H, self.nBas, omega_array, eta, **kwargs)
         if returnHamiltonian:
             return result, H
