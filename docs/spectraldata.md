@@ -42,9 +42,11 @@ exhausted, they are the exact eigenvectors of all states that couple to a one-pa
 the spectrum), labelled by `gnew.nspace_spatials_MCDE`. `ritzMinWeight=1e-6` keeps only eigenvectors with at least that
 one-particle weight, to save memory. `matrixFree=False` uses the stored matrix (`spinAdaptedMCDESparse`) instead.
 
-Note on degenerate levels: `getTopContributionsInEvec` keeps the `topN` largest contributions of every eigenvector
-before summing over a degenerate level, so for degenerate levels its result depends on the (arbitrary) choice of
-eigenvectors within the level, for any eigensolver.
+`getTopContributionsInEvec` sums the weights $|c_i|^2$ over all eigenvectors of a (degenerate) level before keeping
+the `topN` largest, so the assignment does not depend on which eigenvectors an eigensolver returns within a degenerate
+level; equal weights are ordered by basis index. The matrix-free route and full diagonalization then give identical
+assignments. With the float32 stored matrix (`sparkurs`), rounding errors of about 1e-6 Ha can split degenerate levels
+and reorder nearly equal weights.
 
 The rest of this section describes what happens underneath and how to call the routines directly.
 

@@ -491,21 +491,10 @@ class MCDE():
             
             # Step 5: Remove stored zeros
             A.eliminate_zeros()
-            
-            # print("bing")
-            d1=[]
-            d3=[]
-            #spaceObj.stats()
-            for x,v in enumerate(isolated_diag_mask):
-                if v:
-                    continue
-                if x>=len(spaceObj.d1):
-                    d3.append(spaceObj.v(x))
-                else:
-                    d1.append(spaceObj.v(x))
-                    
-            # print(len(isolated_diag_mask))
-            return A,MCDE.Nspace(np.array(d1), np.array(d3))
+
+            # The isolated rows stay in the matrix (only their diagonal is zeroed), so the labels of all rows are
+            # kept: removing them here shifted the label of every later row (wrong peak assignments).
+            return A, spaceObj
             
     def __init__(self,nBas,nO,moEn,erimo,verbose=0):
        
@@ -5246,10 +5235,13 @@ class MCDE():
         
         Notes
         -----
-        Only the ``topN`` largest contributions of each eigenvector are retained
-        before grouping and normalization. Consequently, the returned weights
+        The squared amplitudes are first summed over all eigenvectors of a
+        (degenerate) level, which makes the result independent of the choice of
+        eigenvectors within the level; then the ``topN`` largest summed
+        contributions are retained and normalized. Consequently, the returned weights
         represent the relative importance of the dominant basis states rather than
-        the complete decomposition of the eigenvector.
+        the complete decomposition of the eigenvector. Equal weights are ordered by
+        basis index.
         
         Degeneracies are identified by rounding eigenenergies to
         ``roundingLevel`` decimal places.
@@ -5269,47 +5261,21 @@ class MCDE():
     
         # Dictionary: rounded_energy → list of contribution dicts
         # Each dict: { index : magnitude }
-        grouped = defaultdict(list)
-    
+        # Group eigenvectors by rounded energy, sum |c_i|^2 over all eigenvectors of a (degenerate) level, and only
+        # then keep the topN largest contributions. The summed weights are the diagonal of the projector onto the
+        # level and do not depend on which eigenvectors the eigensolver returns within a degenerate level;
+        # truncating every eigenvector before summing did. Weights equal to 1e-10 are ordered by basis index.
+        levels = defaultdict(list)
         for i in range(MINVEC, MAXVEC):
-    
-            eigval = eigen[i]
-            evec = evecs0[i]
-    
-            # 1. Take probabilities |c|² for the eigenvector
-            probs = np.abs(evec) ** 2
-    
-            # 2. Put (prob, index) pairs and take the top N
-            pairs = list(zip(probs, range(len(probs))))
-            pairs.sort(reverse=True, key=lambda x: x[0])
-            top = pairs[:topN]
-    
-            # 3. Build structure: [eigval, (prob1, idx1), ...]
-            rounded_energy = round(float(eigval), roundingLevel)  # rounding level adjustable
-    
-            # 4. Store this eigenvector's contributions
-            contrib_dict = {idx: prob for prob, idx in top}
-            grouped[rounded_energy].append(contrib_dict)
-    
-        # 5. Sum + normalize contributions for each degenerate energy
+            levels[round(float(eigen[i]), roundingLevel)].append(i)
         result = {}
-    
-        for energy, contrib_list in grouped.items():
-            combined = defaultdict(float)
-    
-            # Sum contributions of all eigenvectors belonging to this energy
-            for contrib in contrib_list:
-                for idx, mag in contrib.items():
-                    combined[idx] += mag
-    
-            # Normalize
-            norm = sum(combined.values())
-            if norm > 0:
-                for k in combined:
-                    combined[k] /= norm
-    
-            result[energy] = dict(combined)
-        
+        for energy, members in levels.items():
+            probs = (np.abs(evecs0[members]) ** 2).sum(axis=0)
+            order = np.lexsort((np.arange(probs.size), -np.round(probs, 10)))   # ties (to 1e-10): by index
+            top = order[:topN]
+            norm = probs[top].sum()
+            result[energy] = {int(idx): (probs[idx] / norm if norm > 0 else probs[idx]) for idx in top}
+
         if ao_labels is not None:
             if not secondBorn:
                 for energy in result:
@@ -5403,8 +5369,10 @@ class MCDE():
         associated with a given energy depends on both the number of grouped
         eigenvectors and the retained contributions.
         
-        If `topN <= 0`, all basis-state contributions are retained before
-        grouping.
+        The squared amplitudes are summed over all eigenvectors of a level before the
+        `topN` largest are kept, so the result does not depend on the choice of
+        eigenvectors within a degenerate level. If `topN <= 0`, all contributions are
+        retained.
         """
 
         if secondBorn==None:
@@ -5421,51 +5389,17 @@ class MCDE():
    
         # Dictionary: rounded_energy → list of contribution dicts
         # Each dict: { index : magnitude }
-        grouped = defaultdict(list)
-    
+        # Sum |c_i|^2 over all eigenvectors of a (degenerate) level first, then keep the topN (see
+        # getTopContributionsInEvec); ties are broken by basis index.
+        levels = defaultdict(list)
         for i in range(MINVEC, MAXVEC):
-             eigval = eigen[i]
-             evec = evecs0[i]
-     
-             # 1. Take probabilities |c|² for the eigenvector
-             probs = np.abs(evec) ** 2
-             
-             # 2. Put (prob, index) pairs and take the top N
-             pairs = list(zip(probs, range(len(probs))))
-             pairs.sort(reverse=True, key=lambda x: x[0])
-             top=pairs[:topN] if topN>0 else pairs[:]
-             
-             # 3. Build structure: [eigval, (prob1, idx1), ...]
-             rounded_energy = round(float(eigval), roundingLevel)  # rounding level adjustable
-             # rounded_energy = eigval  # rounding level adjustable
-     
-             # 4. Store this eigenvector's contributions
-             contrib_dict = {idx: prob for prob, idx in top}
-             grouped[rounded_energy].append(contrib_dict)
-             
-     
-        # 5. Sum + normalize contributions for each degenerate energy
+            levels[round(float(eigen[i]), roundingLevel)].append(i)
         result = {}
-     
-        for energy, contrib_list in grouped.items():
-            combined = defaultdict(float)
-    
-            # Sum contributions of all eigenvectors belonging to this energy
-            for contrib in contrib_list:
-                for idx, mag in contrib.items():
-                    combined[idx] += mag
-    
-            # Normalize
-            # norm = sum(combined.values())
-            # if norm > 0:
-            #     for k in combined:
-            #         combined[k] /= norm
-            sorted_items = sorted(
-                combined.items(),
-                key=lambda x: x[1],
-                reverse=True
-            )
-            
+        for energy, members in levels.items():
+            probs = (np.abs(evecs0[members]) ** 2).sum(axis=0)
+            order = np.lexsort((np.arange(probs.size), -np.round(probs, 10)))   # ties (to 1e-10): by index
+            top = order[:topN] if topN > 0 else order
+            sorted_items = [(int(idx), probs[idx]) for idx in top]
             result[energy] = [
                 (self.nspace_spatials_MCDE.returnNumLabels(idx), val)
                 for idx, val in sorted_items
