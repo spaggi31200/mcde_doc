@@ -4543,7 +4543,25 @@ class MCDE():
         With the Lanczos vectors lv (rows), lv.T @ U are the corresponding (Ritz) eigenvectors of the effective
         Hamiltonian, Eq. (14) of the MCDE paper; when the Krylov space is exhausted they are exact eigenvectors.
         """
-        return scipy.linalg.eigh(MCDE.blockTridiagonal(Ablocks, Bblocks))
+        # T is banded (bandwidth = largest block size): banded storage and solver need O(K * b) memory for T
+        # instead of a dense K x K copy, which matters for large Krylov spaces.
+        sizes = [A.shape[0] for A in Ablocks]
+        off = np.concatenate(([0], np.cumsum(sizes)))
+        K = int(off[-1])
+        bw = min(K - 1, 2 * max(sizes) - 1)
+        if K <= 8000 or bw < 1:                    # dense is faster; banded only where memory matters
+            return scipy.linalg.eigh(MCDE.blockTridiagonal(Ablocks, Bblocks))
+        ab = np.zeros((bw + 1, K))                 # lower band storage: ab[d, j] = T[j + d, j]
+        for k, A in enumerate(Ablocks):
+            r = np.arange(off[k], off[k + 1])
+            for jj, j in enumerate(r):
+                ab[r[jj:] - j, j] = A[jj:, jj]
+            if k:
+                B = Bblocks[k]                       # rows off[k].., columns off[k-1]..
+                cols = np.arange(off[k - 1], off[k])
+                for jj, j in enumerate(cols):
+                    ab[r - j, j] = B[:, jj]
+        return scipy.linalg.eig_banded(ab, lower=True)
 
     @staticmethod
     def AA_BlockLanczos(omega_array, eta, Ablocks, Bblocks, ritz=None):
