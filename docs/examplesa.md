@@ -37,9 +37,16 @@ gnewb = MCDE31.MCDE(nBas, nO, mo_en, eri_mo, verbose=3)
 gnewb.sparkurs()
 gnewb.nspace = gnewb.g03spaceSelection()
 
+spec = gnewb.spectralFunction(omega, eta)  # default: matrix-free
+
+# equivalently, step by step
 op = gnewb.spinAdaptedMCDEOperator()       # nothing is built; seconds, little memory
 spec = gnewb.LanczosSpectrum(op, nBas, omega, eta)
 ```
+
+`spinAdaptedMCDEOperator(secondBorn=True)` gives the second-Born effective Hamiltonian
+(as `spinAdaptedMCDESparseOrig(True)`). The stored matrix (`spinAdaptedMCDESparse`) is still needed for full
+diagonalization and for peak assignment from eigenvectors.
 
 `op` is a `scipy.sparse.linalg.LinearOperator` with the same basis and ordering as `spinAdaptedMCDESparse`
 (one-particle states, then D1 and D2 for every spatial configuration). It evaluates $H x$ directly from the

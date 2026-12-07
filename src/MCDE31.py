@@ -78,10 +78,13 @@ class MCDEOperator(sp_linalg.LinearOperator):
         triples : spatial three-particle configurations (i, j, l), i >= j, in basis order (sequence of 3-tuples)
         zero_isolated : if True, the decoupled D2 states with i = j get a zero diagonal (as
                   `remove_single_values=True` does for the stored matrix), otherwise e_i + e_j - e_l
-        blocks  : for testing: subset of {"e1p", "e3p", "wing", "D1D1", "D2D2", "D1D2"}; default all
+        blocks  : subset of {"e1p", "e3p", "wing", "D1D1", "D2D2", "D1D2"}; default all (the MCDE Hamiltonian).
+                  {"e1p", "e3p", "wing"} gives the second-Born effective Hamiltonian.
+        virtual_shift : added to the energies of virtual orbitals in the three-particle diagonal only (as
+                  `shift_virtual_energy` in the second-Born part of `spinAdaptedMCDESparse`)
     """
 
-    def __init__(self, mo_en, eri, nO, triples, zero_isolated=True, blocks=None):
+    def __init__(self, mo_en, eri, nO, triples, zero_isolated=True, blocks=None, virtual_shift=0.0):
         self.n = n = len(mo_en)
         self.nO = nO
         self.eps = np.asarray(mo_en, dtype=np.float64)
@@ -103,8 +106,9 @@ class MCDEOperator(sp_linalg.LinearOperator):
             ii, jj, ll = i[t] - p0, j[t] - p0, l[t] - s0
             if np.any(ii < jj):
                 raise ValueError("three-particle configurations must have i >= j")
+            e_sh = self.eps + np.where(np.arange(n) >= nO, virtual_shift, 0.0)
             ch = dict(P=P_sign, nP=nP, nS=nS, t=t, ii=ii, jj=jj, ll=ll, diag=(ii == jj),
-                      e3=self.eps[i[t]] + self.eps[j[t]] - self.eps[l[t]])
+                      e3=e_sh[i[t]] + e_sh[j[t]] - e_sh[l[t]])
             # ladder in packed pair form (X1 symmetric, X2 antisymmetric in (m,o); only i >= j is needed):
             #   T1[i>=j] = sum_{m>=o} Lp[(ij),(mo)] X1[m,o],  Lp = (im|jo) + (io|jm) for m>o, (im|jm) for m=o
             #   T2[i>j]  = sum_{m>o}  Lm[(ij),(mo)] X2[m,o],  Lm = (im|jo) - (io|jm)
@@ -3284,7 +3288,7 @@ class MCDE():
     
     
 
-    def spinAdaptedMCDEOperator(self):
+    def spinAdaptedMCDEOperator(self, secondBorn=False):
         """
         Matrix-free version of `spinAdaptedMCDESparse` (MCDE part, Appendix A): returns an `MCDEOperator`, a
         `scipy.sparse.linalg.LinearOperator` with the same basis and ordering, which evaluates products H @ x from
@@ -3297,6 +3301,11 @@ class MCDE():
         states in basis order (also the decoupled D2 states with i = j, whose diagonal is zero if
         `self.remove_single_values`).
 
+        Parameters:
+            secondBorn : if True, the second-Born effective Hamiltonian (no three-particle interaction, virtual
+                         energies shifted by `self.shift_virtual_energy` in the three-particle diagonal), as built by
+                         `spinAdaptedMCDESparseOrig(True)` (`spinAdaptedMCDESparse` ignores secondBorn) (bool)
+
         Returns:
             MCDEOperator of shape (nBas + 2 N3, nBas + 2 N3)
         """
@@ -3306,7 +3315,11 @@ class MCDE():
         key = (sp3[:, 0] * self.nBas + sp3[:, 1]) * self.nBas + sp3[:, 2]
         _, first = np.unique(key, return_index=True)
         triples = sp3[np.sort(first)]
-        op = MCDEOperator(self.mo_en, self.eri_mo, self.nO, triples, zero_isolated=self.remove_single_values)
+        if secondBorn:
+            op = MCDEOperator(self.mo_en, self.eri_mo, self.nO, triples, zero_isolated=self.remove_single_values,
+                              blocks=["e1p", "e3p", "wing"], virtual_shift=self.shift_virtual_energy)
+        else:
+            op = MCDEOperator(self.mo_en, self.eri_mo, self.nO, triples, zero_isolated=self.remove_single_values)
         self.nspace_spatials_MCDE = MCDE.Nspace(np.arange(self.nBas), np.repeat(triples, 2, axis=0))
         self.timed("Creating matrix-free spin-adapted MCDE operator", 2)
         return op
@@ -4307,7 +4320,8 @@ class MCDE():
         `_lanczosChain`); its coefficients are then frozen while the others continue.
 
         Returns:
-            list of (a, b) per chain
+            list of (a, b, converged) per chain; converged is False if the chain reached maxiter while a
+            convergence check was requested
         """
         M, p = S0.shape
         if reorthogonalize:
@@ -4363,7 +4377,8 @@ class MCDE():
             b[k + 1, active] = bk[active]
             v_prev = v
             v = np.where(active, W / np.where(bk > 0, bk, 1.0), 0.0)
-        return [(a[:nsteps[i], i].copy(), b[:nsteps[i], i].copy()) for i in range(p)]
+        unconverged = active if check is not None else np.zeros(p, dtype=bool)
+        return [(a[:nsteps[i], i].copy(), b[:nsteps[i], i].copy(), not unconverged[i]) for i in range(p)]
 
     @staticmethod
     def connectedComponents(matrix, indices):
@@ -4505,6 +4520,53 @@ class MCDE():
                 T[off[k - 1]:off[k], off[k]:off[k + 1]] = B.T
         return T
 
+    def spectralFunction(self,omega_array,eta,matrixFree=True,secondBorn=False,returnHamiltonian=False,**kwargs):
+        """
+        One-particle spectral function $A(\\omega)=\\sum_i A_{ii}(\\omega)$ (Eqs. (11) and (13)) of the spin-adapted
+        effective Hamiltonian: the default way to compute a spectrum.
+
+        By default the Hamiltonian is not built: the matrix-free operator (`spinAdaptedMCDEOperator`) supplies the
+        products H @ x, and every A_ii comes from its own Lanczos chain (`LanczosSpectrum`, method "chains", stopped when the
+        spectrum on `omega_array` has converged; no reorthogonalization above dimension 5000). With `matrixFree=False`
+        the stored sparse matrix of `spinAdaptedMCDESparse` is used instead (needed e.g. for full diagonalization).
+        The three-particle space is `self.nspace` (default: `g03spaceSelection()`).
+
+        Parameters:
+            omega_array : energies (shape: (K,))
+            eta         : Lorentzian broadening (float)
+            matrixFree  : use the matrix-free operator (True, default) or the stored matrix (False):
+                          `spinAdaptedMCDESparse`, or `spinAdaptedMCDESparseOrig` for second Born (bool)
+            secondBorn  : second-Born instead of MCDE effective Hamiltonian (bool)
+            returnHamiltonian : also return the operator or matrix that was used (bool)
+            **kwargs    : passed to `LanczosSpectrum` (e.g. returnDiagonal, convergenceTol, orthogonalize, method,
+                          indices, weights). Defaults here: method="chains"; reorthogonalization only for dimensions
+                          up to 5000 (cheap, and the chains then end exactly), none above.
+
+        Returns:
+            A(omega_array) : array (omega, A) of shape (K, 2) (and the diagonal elements if returnDiagonal=True)
+            H (optional)   : the operator or matrix
+        """
+        if getattr(self, "nspace", None) is None:
+            self.nspace = self.g03spaceSelection()
+        if matrixFree:
+            H = self.spinAdaptedMCDEOperator(secondBorn=secondBorn)
+        elif secondBorn:
+            # spinAdaptedMCDESparse ignores secondBorn; spinAdaptedMCDESparseOrig builds the second-Born matrix
+            mcde_flag = self.mcde
+            self.mcde = False
+            try:
+                H = self.spinAdaptedMCDESparseOrig(True)
+            finally:
+                self.mcde = mcde_flag
+        else:
+            H = self.spinAdaptedMCDESparse(False)
+        kwargs.setdefault("method", "chains")
+        kwargs.setdefault("orthogonalize", H.shape[0] <= 5000)   # small: exact termination; large: no reorth.
+        result = self.LanczosSpectrum(H, self.nBas, omega_array, eta, **kwargs)
+        if returnHamiltonian:
+            return result, H
+        return result
+
     def LanczosSpectrum(self,matrix,nbas,omega_array,eta,indices=None,weights=None,method="auto",convergenceTol=1e-8,checkEvery=100,orthogonalize=True,maxdim=None,blockMaxDim=20000,batchSize=None,memoryLimit=4e9,returnDiagonal=False):
         """
         One-particle spectral function, Eq. (11) with each diagonal element from Eq. (13):
@@ -4596,8 +4658,11 @@ class MCDE():
                     S0[local[c0:c0 + bs], np.arange(S0.shape[1])] = 1.0
                     res = MCDE._lanczosChainsBatched(Hc, S0, self.iterations, self.lanczos_tol,
                                                      reorthogonalize=orthogonalize, check=check)
-                    for i, (a, b) in zip(members[c0:c0 + bs], res):
+                    for i, (a, b, conv) in zip(members[c0:c0 + bs], res):
                         self.verbose3(f"chain for state {i}: {len(a)} steps")
+                        if not conv:
+                            warnings.warn(f"Lanczos chain for state {i} reached self.iterations = {self.iterations} "
+                                          f"before its spectrum converged to {convergenceTol}; increase self.iterations.")
                         diagonal[i] = MCDE.AA_Lanczos(omega_array, eta, a, b)[:, 1]
             else:
                 raise ValueError("method must be 'auto', 'block' or 'chains'")

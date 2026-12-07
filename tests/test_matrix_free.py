@@ -50,4 +50,37 @@ for method in ("block", "chains"):
     err = np.abs(A - A_exact).max() / A_exact.max()
     print(f"LanczosSpectrum({method}) with the operator vs full diagonalization: {err:.1e}")
     assert err < 1e-8
+# second Born (with a virtual-energy shift) against the stored second-Born matrix
+g.shift_virtual_energy = 0.3
+g.mcde = False
+Hsb = g.spinAdaptedMCDESparseOrig(True).toarray()
+g.mcde = True
+opsb = g.spinAdaptedMCDEOperator(secondBorn=True)
+print(f"second Born: max |H_operator - H_stored| = {np.abs(opsb.toarray() - Hsb).max():.1e}")
+assert np.abs(opsb.toarray() - Hsb).max() < 1e-12
+e2, v2 = np.linalg.eigh(Hsb)
+A_sb_exact = MCDE.AA_vectorized(omega, eta, e2, v2, n)[:, 1]
+g.shift_virtual_energy = 0.0
+
+# the default entry point: matrix-free (default) and stored, MCDE and second Born
+for mf in (True, False):
+    A = g.spectralFunction(omega, eta, matrixFree=mf)[:, 1]
+    err = np.abs(A - A_exact).max() / A_exact.max()
+    print(f"spectralFunction(matrixFree={mf}) vs full diagonalization: {err:.1e}")
+    assert err < 1e-8
+g.shift_virtual_energy = 0.3
+for mf in (True, False):
+    A = g.spectralFunction(omega, eta, secondBorn=True, matrixFree=mf)[:, 1]
+    err = np.abs(A - A_sb_exact).max() / A_sb_exact.max()
+    print(f"spectralFunction(secondBorn=True, matrixFree={mf}) vs full diagonalization: {err:.1e}")
+    assert err < 1e-8
+g.shift_virtual_energy = 0.0
+
+# a chain stopped by the iteration limit before convergence must warn
+g.iterations = 20
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    g.spectralFunction(omega, eta, orthogonalize=False, checkEvery=5)
+    assert any("before its spectrum converged" in str(x.message) for x in w)
+print("unconverged chains are reported")
 print("ALL TESTS PASSED")

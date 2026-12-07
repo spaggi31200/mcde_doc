@@ -19,6 +19,24 @@ eb,evb=np.linalg.eigh(cb)
 ## <a id="lanczos"></a> Haydock-Lanczos
 
 If the effective Hamiltonian matrix is too big, one can use the Haydock-Lanczos algorithm.
+The default way to compute a spectrum is `spectralFunction`, which does not build the Hamiltonian at all:
+
+```python
+gnew = MCDE31.MCDE(nBas, nO, mo_en, eri_mo, verbose=3)
+gnew.sparkurs()
+gnew.nspace = gnew.g03spaceSelection()
+
+omega = np.linspace(-3.5, 0.0, 4000)
+eta = 0.002
+spec = gnew.spectralFunction(omega, eta)                     # MCDE, matrix-free
+spec_sb = gnew.spectralFunction(omega, eta, secondBorn=True)  # second Born, matrix-free
+# spec[:,0] = omega, spec[:,1] = A(omega) = sum_i A_ii(omega)
+```
+
+It uses the [matrix-free operator](./examplesa.md#matrixfree) and one Lanczos chain per one-particle state
+(`LanczosSpectrum` below). `matrixFree=False` uses the stored matrix instead; `returnDiagonal=True` also returns the
+individual $A_{ii}$; other options of `LanczosSpectrum` can be passed as keywords. The rest of this section describes
+what happens underneath and how to call the routines directly.
 
 A Lanczos recursion started from a vector $\psi_0$ gives one diagonal element of the Green's function,
 $-\frac{1}{\pi}\mathrm{Im}\langle\psi_0|G(z)|\psi_0\rangle$, as a continued fraction. The one-particle spectral function
