@@ -37,7 +37,7 @@ gnewb = MCDE31.MCDE(nBas, nO, mo_en, eri_mo, verbose=3)
 gnewb.sparkurs()
 gnewb.nspace = gnewb.g03spaceSelection()
 
-spec = gnewb.spectralFunction(omega, eta, matrixFree=True)
+spec = gnewb.spectralFunction(omega, eta)    # default: matrix-free
 
 # equivalently, step by step
 op = gnewb.spinAdaptedMCDEOperator()       # nothing is built; seconds, little memory
@@ -45,8 +45,9 @@ spec = gnewb.LanczosSpectrum(op, nBas, omega, eta)
 ```
 
 `spinAdaptedMCDEOperator(secondBorn=True)` gives the second-Born effective Hamiltonian
-(as `spinAdaptedMCDESparseOrig(True)`). The stored matrix (`spinAdaptedMCDESparse`) is still needed for full
-diagonalization and for peak assignment from eigenvectors.
+(as `spinAdaptedMCDESparseOrig(True)`). Eigenvectors for peak assignment come from block Lanczos
+(`spectralFunction(..., returnEigenvectors=True)`); for a full diagonalization of a small system, `op.toarray()` gives
+the dense matrix.
 
 `op` is a `scipy.sparse.linalg.LinearOperator` with the same basis and ordering as `spinAdaptedMCDESparse`
 (one-particle states, then D1 and D2 for every spatial configuration). It evaluates $H x$ directly from the
@@ -67,6 +68,7 @@ Measured for Ne (2-core machine, 8 GB; `sparkurs` settings for the stored matrix
 | operator: build / memory | < 1 s / 50 MB | 1 s / 0.4 GB |
 | one product $Hx$ (stored / operator) | 10 ms / 9 ms | – / – |
 | spectrum, 46 resp. 80 chains without reorthogonalization | 270 s | 54 min |
+| spectrum + eigenvectors, block Lanczos with symmetry blocks (stored / operator) | 123 s / 137 s | – / – |
 
 With the operator, all Lanczos variants agree with full diagonalization (aug-cc-pVTZ) to about 1e-11 of the
 largest peak. The stored float32 matrix itself gives deviations of about 1e-4 in the aug-cc-pVTZ spectrum.

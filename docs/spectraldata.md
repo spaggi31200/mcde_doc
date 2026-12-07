@@ -19,7 +19,7 @@ eb,evb=np.linalg.eigh(cb)
 ## <a id="lanczos"></a> Haydock-Lanczos
 
 If the effective Hamiltonian matrix is too big, one can use the Haydock-Lanczos algorithm.
-The default way to compute a spectrum is `spectralFunction`:
+The default way to compute a spectrum, and the eigenvectors for peak assignment, is `spectralFunction`:
 
 ```python
 gnew = MCDE31.MCDE(nBas, nO, mo_en, eri_mo, verbose=3)
@@ -28,17 +28,25 @@ gnew.nspace = gnew.g03spaceSelection()
 
 omega = np.linspace(-3.5, 0.0, 4000)
 eta = 0.002
-spec, cb = gnew.spectralFunction(omega, eta, returnHamiltonian=True)   # MCDE, stored matrix
-spec_sb = gnew.spectralFunction(omega, eta, secondBorn=True)           # second Born
-spec_mf = gnew.spectralFunction(omega, eta, matrixFree=True)           # MCDE, matrix-free
+spec = gnew.spectralFunction(omega, eta)                                    # MCDE spectrum
+spec, eigen, evecs = gnew.spectralFunction(omega, eta, returnEigenvectors=True)
+peaks = gnew.getTopContributionsInEvec(eigen, evecs, topN=3)                # peak assignment
+spec_sb = gnew.spectralFunction(omega, eta, secondBorn=True)                # second Born
 # spec[:,0] = omega, spec[:,1] = A(omega) = sum_i A_ii(omega)
 ```
 
-By default the stored matrix is built (`spinAdaptedMCDESparse`); with `returnHamiltonian=True` it is returned for
-full diagonalization and peak assignment. `matrixFree=True` uses the [matrix-free operator](./examplesa.md#matrixfree)
-instead, for basis sets where the stored matrix does not fit in memory. `returnDiagonal=True` also returns the individual
-$A_{ii}$; other options of `LanczosSpectrum` can be passed as keywords. The rest of this section describes what happens
-underneath and how to call the routines directly.
+By default the Hamiltonian is not built: the [matrix-free operator](./examplesa.md#matrixfree) is split
+automatically into its symmetry blocks, and each block is treated by block Lanczos started from all its one-particle
+states. The eigenvectors follow from the Lanczos vectors (Eq. (14) of the MCDE paper); since the Krylov space is
+exhausted, they are the exact eigenvectors of all states that couple to a one-particle state (the only ones visible in
+the spectrum), labelled by `gnew.nspace_spatials_MCDE`. `ritzMinWeight=1e-6` keeps only eigenvectors with at least that
+one-particle weight, to save memory. `matrixFree=False` uses the stored matrix (`spinAdaptedMCDESparse`) instead.
+
+Note on degenerate levels: `getTopContributionsInEvec` keeps the `topN` largest contributions of every eigenvector
+before summing over a degenerate level, so for degenerate levels its result depends on the (arbitrary) choice of
+eigenvectors within the level, for any eigensolver.
+
+The rest of this section describes what happens underneath and how to call the routines directly.
 
 A Lanczos recursion started from a vector $\psi_0$ gives one diagonal element of the Green's function,
 $-\frac{1}{\pi}\mathrm{Im}\langle\psi_0|G(z)|\psi_0\rangle$, as a continued fraction. The one-particle spectral function
@@ -75,8 +83,12 @@ Each $A_{ii}$ is normalized to 1, so $\int A(\omega)\,d\omega = $ `nBas`.
    when the residual is below `lanczos_tol`, or after `iterations` steps. With `orthogonalize=False` no
    reorthogonalization is done: memory O(dim) per chain and several times faster per step, but more steps may be needed
    (raise `gnew.iterations` accordingly).
-4. `method="auto"` (default) uses the block method for components up to `blockMaxDim=20000` and chains above, and
-   always chains for the matrix-free operator.
+4. `method="auto"` (default) uses the block method for components up to `blockMaxDim=20000` and chains above.
+5. **Symmetry blocks of the matrix-free operator** (`detectSymmetry=True`): orbitals are grouped into symmetry classes
+   from the integrals ((pq|rr) and (pr|qr) vanish unless p and q transform alike), basis states by the classes of their
+   orbitals, and one product of the operator with a random vector per group shows which groups couple
+   (`MCDEOperator.couplingBlocks`). For abelian point groups these are the irreducible representations, for atoms the
+   parities. Each block gets its own operator (`MCDEOperator.restrict`).
 
 For Ne/aug-cc-pVTZ (dimension 9886) all variants agree with exact diagonalization to about 1e-11 (relative to the
 largest peak, $\eta$ = 0.002 Ha).

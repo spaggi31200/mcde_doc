@@ -62,11 +62,40 @@ e2, v2 = np.linalg.eigh(Hsb)
 A_sb_exact = MCDE.AA_vectorized(omega, eta, e2, v2, n)[:, 1]
 g.shift_virtual_energy = 0.0
 
-# the default entry point: stored (default) and matrix-free, MCDE and second Born
+# the default entry point: matrix-free (default) and stored, MCDE and second Born
 g.iterations = 4 * Hs.shape[0]
 A_def, H_def = g.spectralFunction(omega, eta, returnHamiltonian=True)
-assert not isinstance(H_def, MCDEOperator) and np.abs(H_def.toarray() - Hs).max() < 1e-12
-print("spectralFunction default uses the stored matrix of spinAdaptedMCDESparse")
+assert isinstance(H_def, MCDEOperator)
+print("spectralFunction default uses the matrix-free operator")
+
+# eigenvectors for peak assignment from the default route vs full diagonalization
+spec, eig_r, vec_r = g.spectralFunction(omega, eta, returnEigenvectors=True)
+res = np.linalg.norm(Hs @ vec_r - vec_r * eig_r, axis=0).max()
+bright = (v[:n] ** 2).sum(0) > 1e-10
+found = all(np.abs(eig_r - x).min() < 1e-8 for x in e[bright])
+# complete weight distribution per eigenvalue (basis-independent within degenerate levels)
+def level_weights(ev, vec, wmin=1e-6):
+    out = {}
+    for x in np.unique(np.round(ev, 7)):
+        k = np.abs(ev - x) < 1e-7
+        if (vec[:n][:, k] ** 2).sum() >= wmin:
+            out[x] = (vec[:, k] ** 2).sum(1)
+    return out
+# bright part of each exact eigenspace
+eb, vb = [], []
+for x in np.unique(np.round(e, 7)):
+    k = np.abs(e - x) < 1e-7
+    U_, S_, _ = np.linalg.svd(v[:, k] @ v[:n, k].T, full_matrices=False)
+    r = int((S_ > 1e-8).sum())
+    if r:
+        eb += [x] * r; vb.append(U_[:, :r])
+Wr, We = level_weights(eig_r, vec_r), level_weights(np.array(eb), np.concatenate(vb, axis=1))
+wdiff = max(np.abs(Wr[x] - We[x]).max() for x in Wr)
+print(f"eigenvectors: residual {res:.1e}, all bright eigenvalues found: {found}, "
+      f"level weights vs full diagonalization {wdiff:.1e}")
+assert res < 1e-8 and found and set(Wr) == set(We) and wdiff < 1e-8
+peaks = g.getTopContributionsInEvec(eig_r, vec_r, topN=3)
+assert len(peaks) > 0
 for mf in (True, False):
     A = g.spectralFunction(omega, eta, matrixFree=mf)[:, 1]
     err = np.abs(A - A_exact).max() / A_exact.max()
@@ -84,7 +113,7 @@ g.shift_virtual_energy = 0.0
 g.iterations = 20
 with warnings.catch_warnings(record=True) as w:
     warnings.simplefilter("always")
-    g.spectralFunction(omega, eta, matrixFree=True, orthogonalize=False, checkEvery=5)
+    g.spectralFunction(omega, eta, method="chains", orthogonalize=False, checkEvery=5)
     assert any("before its spectrum converged" in str(x.message) for x in w)
 print("unconverged chains are reported")
 print("ALL TESTS PASSED")
