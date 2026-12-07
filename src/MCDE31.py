@@ -38,6 +38,7 @@ import numpy as np
 import scipy.linalg
 import time
 import warnings
+import tempfile
 from scipy.sparse import lil_matrix, csr_matrix
 import scipy.sparse as sp_sparse
 import scipy.sparse.csgraph as sp_csgraph
@@ -4468,7 +4469,7 @@ class MCDE():
             groups[labels[i]].append(int(i))
         return [(np.flatnonzero(labels == c), members) for c, members in groups.items()]
 
-    def LanczosBlock(self, matrix, starts, maxdim=None, returnLanczosVectors=False, deflationTol=1e-10):
+    def LanczosBlock(self, matrix, starts, maxdim=None, returnLanczosVectors=False, deflationTol=1e-10, vectorsOnDisk=None):
         """
         Block Haydock-Lanczos algorithm from the unit vectors $|i\\rangle$, i in `starts` (one-particle states).
         It transforms `matrix` into a block tridiagonal matrix with diagonal blocks $A_k$ and off-diagonal blocks
@@ -4486,6 +4487,10 @@ class MCDE():
                           max(self.lanczos_tol, deflationTol * ||H||), with ||H|| estimated from the blocks so far.
                           A purely absolute threshold would keep rounding noise as new directions when the
                           Krylov space closes (e.g. for atoms, whose symmetry makes it small). (float)
+            vectorsOnDisk : keep the Lanczos vectors in a temporary file-backed array (np.memmap) instead of memory.
+                          The operating system keeps them in RAM while they are used, but can release that memory
+                          later (e.g. while the Lanczos matrix is diagonalized). Default: when they need more than
+                          1 GB. The file is deleted when the array is no longer used. (bool or None)
 
         Returns:
             Ablocks : list of symmetric diagonal blocks, A_k of shape (p_k, p_k)
@@ -4498,7 +4503,12 @@ class MCDE():
         p = len(starts)
         maxdim = M if maxdim is None else min(int(maxdim), M)
         tol = self.lanczos_tol
-        V = np.empty((maxdim, M))
+        if vectorsOnDisk is None:
+            vectorsOnDisk = 8.0 * maxdim * M > 1e9
+        if vectorsOnDisk:
+            V = np.memmap(tempfile.TemporaryFile(), dtype=np.float64, mode="w+", shape=(maxdim, M))
+        else:
+            V = np.empty((maxdim, M))
         Q = np.zeros((M, p))
         Q[starts, np.arange(p)] = 1.0
         Ablocks, Bblocks = [], [np.zeros((p, 0))]
@@ -4543,25 +4553,8 @@ class MCDE():
         With the Lanczos vectors lv (rows), lv.T @ U are the corresponding (Ritz) eigenvectors of the effective
         Hamiltonian, Eq. (14) of the MCDE paper; when the Krylov space is exhausted they are exact eigenvectors.
         """
-        # T is banded (bandwidth = largest block size): banded storage and solver need O(K * b) memory for T
-        # instead of a dense K x K copy, which matters for large Krylov spaces.
-        sizes = [A.shape[0] for A in Ablocks]
-        off = np.concatenate(([0], np.cumsum(sizes)))
-        K = int(off[-1])
-        bw = min(K - 1, 2 * max(sizes) - 1)
-        if K <= 8000 or bw < 1:                    # dense is faster; banded only where memory matters
-            return scipy.linalg.eigh(MCDE.blockTridiagonal(Ablocks, Bblocks))
-        ab = np.zeros((bw + 1, K))                 # lower band storage: ab[d, j] = T[j + d, j]
-        for k, A in enumerate(Ablocks):
-            r = np.arange(off[k], off[k + 1])
-            for jj, j in enumerate(r):
-                ab[r[jj:] - j, j] = A[jj:, jj]
-            if k:
-                B = Bblocks[k]                       # rows off[k].., columns off[k-1]..
-                cols = np.arange(off[k - 1], off[k])
-                for jj, j in enumerate(cols):
-                    ab[r - j, j] = B[:, jj]
-        return scipy.linalg.eig_banded(ab, lower=True)
+        # dense solver, overwriting T (a banded solver needs more workspace for all eigenvectors)
+        return scipy.linalg.eigh(MCDE.blockTridiagonal(Ablocks, Bblocks), overwrite_a=True, check_finite=False)
 
     @staticmethod
     def AA_BlockLanczos(omega_array, eta, Ablocks, Bblocks, ritz=None):
@@ -4780,12 +4773,13 @@ class MCDE():
                     keep = (U[:p0] ** 2).sum(0) >= ritzMinWeight
                     if ritzWindow is not None:
                         keep &= (theta >= ritzWindow[0]) & (theta <= ritzWindow[1])
-                    vec = lv.T @ U[:, keep]                          # (component dimension, L)
+                    vec = np.asarray(lv.T @ U[:, keep])              # (component dimension, L)
                     full = np.zeros((H.shape[0], vec.shape[1]))
                     full[states] = vec
                     eig_parts.append(theta[keep])
                     vec_parts.append(full)
                     del lv, vec
+                del theta, U
             elif use == "chains":
                 check = None if convergenceTol is None else (omega_array, eta, convergenceTol, int(checkEvery))
                 Mc = len(states)
