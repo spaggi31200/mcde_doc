@@ -26,7 +26,8 @@ $A(\omega)=\sum_i A_{ii}(\omega)$ therefore needs one recursion per one-particle
 started from all of them. `LanczosSpectrum` does this and sums the results:
 
 ```python
-# cb is the effective Hamiltonian (sparse or dense), gnew the MCDE object, nBas the number of one-particle states
+# cb is the effective Hamiltonian (sparse, dense, or the matrix-free operator from spinAdaptedMCDEOperator),
+# gnew the MCDE object, nBas the number of one-particle states
 import numpy as np
 omega = np.linspace(-3.5, 0.0, 4000)
 eta = 0.002
@@ -42,16 +43,20 @@ Each $A_{ii}$ is normalized to 1, so $\int A(\omega)\,d\omega = $ `nBas`.
 1. **Coupled blocks.** The sparsity graph of the matrix is split into connected components. States in different components
    are never coupled (for Ne: gerade and ungerade orbitals), and three-particle states that no orbital can reach are dropped.
    Each component is treated with its own, smaller matrix. A float32 matrix (as produced with `sparkurs`) is converted
-   once to float64; otherwise it would be converted again in every product.
+   once to float64; otherwise it would be converted again in every product. With the
+   [matrix-free operator](./examplesa.md#matrixfree) there is no stored sparsity pattern, and the full space is used.
 2. **Block method** (`method="block"`): one block Lanczos recursion per component, started from all its one-particle states
    at once (`LanczosBlock`), until the Krylov space is exhausted. Sparse products and reorthogonalization act on blocks of
    vectors (BLAS-3). The Lanczos vectors are kept: memory about `8*dim**2` bytes for a component of dimension `dim`.
-3. **Chain method** (`method="chains"`): one Lanczos chain per one-particle state. A chain stops when its spectrum on the
+3. **Chain method** (`method="chains"`): one Lanczos chain per one-particle state. Several chains run in lockstep
+   (`batchSize`, by default as many as fit in `memoryLimit=4e9` bytes of Lanczos vectors), so that each step needs one
+   product of the matrix with a block of vectors, which is much faster per vector. A chain stops when its spectrum on the
    `omega` grid has converged (`convergenceTol`, default `1e-8` relative to the maximum, checked every `checkEvery=100` steps),
    when the residual is below `lanczos_tol`, or after `iterations` steps. With `orthogonalize=False` no
    reorthogonalization is done: memory O(dim) per chain and several times faster per step, but more steps may be needed
    (raise `gnew.iterations` accordingly).
-4. `method="auto"` (default) uses the block method for components up to `blockMaxDim=20000` and chains above.
+4. `method="auto"` (default) uses the block method for components up to `blockMaxDim=20000` and chains above, and
+   always chains for the matrix-free operator.
 
 For Ne/aug-cc-pVTZ (dimension 9886) all variants agree with exact diagonalization to about 1e-11 (relative to the
 largest peak, $\eta$ = 0.002 Ha).

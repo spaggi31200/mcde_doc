@@ -41,10 +41,193 @@ import warnings
 from scipy.sparse import lil_matrix, csr_matrix
 import scipy.sparse as sp_sparse
 import scipy.sparse.csgraph as sp_csgraph
+import scipy.sparse.linalg as sp_linalg
 from collections import defaultdict
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
+
+
+class MCDEOperator(sp_linalg.LinearOperator):
+    """
+    Matrix-free spin-adapted (3,1)-MCDE effective Hamiltonian (Appendix A of the MCDE paper, doublet channel).
+
+    The basis and its ordering are those of `MCDE.spinAdaptedMCDESparse`: the nBas one-particle states first, then for
+    every spatial three-particle configuration (i>=j, l) of `triples` the D1 state followed by the D2 state.
+    Instead of storing the matrix, a product H @ x is evaluated with the Kronecker deltas of Eq. (6) worked out
+    analytically: with the D1 (D2) amplitudes written as a tensor X1 (X2) symmetric (antisymmetric) in its first two
+    indices, every three-particle block reduces to three contractions with the two-electron integrals,
+
+        T[i,j,l] = sum_mo (im|jo) X[m,o,l]          (delta_lk terms)
+        J[i,j,l] = sum_ok (io|kl) X[j,o,k]          (delta_mj, delta_io, delta_oj, delta_im terms)
+        K[i,j,l] = sum_ok (il|ko) X[j,o,k]
+
+    done separately for the 2h1p (i,j occupied, l virtual) and 2p1h (i,j virtual, l occupied) channels, which do not
+    couple. With x1 = D1 and x2 = D2 amplitudes, P = +1 (2p1h) or -1 (2h1p), s_ij = 1/sqrt(2)**delta_ij:
+
+        (H x)_D1 = e3p x1 + s_ij P [2 T1 - (2J1 - K1)_ij - (2J1 - K1)_ji + sqrt(3) (K2_ij + K2_ji)] + coupling to 1p
+        (H x)_D2 = e3p x2 +      P [2 T2 + (2J2 - 3K2)_ij - (2J2 - 3K2)_ji + sqrt(3) (K1_ji - K1_ij)] + coupling to 1p
+
+    The cost of a product is of the order of the number of nonzero matrix elements, but no matrix is built or stored,
+    and the contractions run as dense matrix-matrix products (BLAS-3). `matmat` treats blocks of vectors at once.
+
+    Parameters:
+        mo_en   : orbital energies (nBas,)
+        eri     : two-electron integrals in chemist's notation (pq|rs), shape (nBas,)*4
+        nO      : number of occupied spatial orbitals
+        triples : spatial three-particle configurations (i, j, l), i >= j, in basis order (sequence of 3-tuples)
+        zero_isolated : if True, the decoupled D2 states with i = j get a zero diagonal (as
+                  `remove_single_values=True` does for the stored matrix), otherwise e_i + e_j - e_l
+        blocks  : for testing: subset of {"e1p", "e3p", "wing", "D1D1", "D2D2", "D1D2"}; default all
+    """
+
+    def __init__(self, mo_en, eri, nO, triples, zero_isolated=True, blocks=None):
+        self.n = n = len(mo_en)
+        self.nO = nO
+        self.eps = np.asarray(mo_en, dtype=np.float64)
+        self.blocks = set(blocks) if blocks is not None else {"e1p", "e3p", "wing", "D1D1", "D2D2", "D1D2"}
+        trip = np.asarray(triples, dtype=np.int64).reshape(-1, 3)
+        self.triples = trip
+        dim = n + 2 * len(trip)
+        super().__init__(dtype=np.float64, shape=(dim, dim))
+        eri = np.asarray(eri)
+        occ, vir = np.arange(nO), np.arange(nO, n)
+        self.channels = []
+        for P_sign, Pr, Sr in ((-1.0, occ, vir), (1.0, vir, occ)):          # 2h1p, 2p1h
+            i, j, l = trip[:, 0], trip[:, 1], trip[:, 2]
+            sel = np.isin(i, Pr) & np.isin(j, Pr) & np.isin(l, Sr)
+            t = np.flatnonzero(sel)
+            if t.size == 0:
+                continue
+            nP, nS, p0, s0 = len(Pr), len(Sr), Pr[0], Sr[0]
+            ii, jj, ll = i[t] - p0, j[t] - p0, l[t] - s0
+            if np.any(ii < jj):
+                raise ValueError("three-particle configurations must have i >= j")
+            ch = dict(P=P_sign, nP=nP, nS=nS, t=t, ii=ii, jj=jj, ll=ll, diag=(ii == jj),
+                      e3=self.eps[i[t]] + self.eps[j[t]] - self.eps[l[t]])
+            # ladder in packed pair form (X1 symmetric, X2 antisymmetric in (m,o); only i >= j is needed):
+            #   T1[i>=j] = sum_{m>=o} Lp[(ij),(mo)] X1[m,o],  Lp = (im|jo) + (io|jm) for m>o, (im|jm) for m=o
+            #   T2[i>j]  = sum_{m>o}  Lm[(ij),(mo)] X2[m,o],  Lm = (im|jo) - (io|jm)
+            G = eri[np.ix_(Pr, Pr, Pr, Pr)].astype(np.float64).transpose(0, 2, 1, 3)      # G[i,j,m,o] = (im|jo)
+            pi, pj = np.tril_indices(nP)                                                  # pairs i >= j
+            qi, qj = np.tril_indices(nP, -1)                                              # pairs i > j
+            ch["Lp"] = (G[pi[:, None], pj[:, None], pi[None, :], pj[None, :]]
+                        + np.where(pi != pj, 1.0, 0.0)[None, :] * G[pi[:, None], pj[:, None], pj[None, :], pi[None, :]])
+            ch["Lm"] = (G[qi[:, None], qj[:, None], qi[None, :], qj[None, :]]
+                        - G[qi[:, None], qj[:, None], qj[None, :], qi[None, :]])
+            del G
+            ch["pid"] = ii * (ii + 1) // 2 + jj                                           # index of (i>=j) in pi,pj
+            ch["qid"] = np.where(ii > jj, ii * (ii - 1) // 2 + jj, 0)                     # index of (i>j) in qi,qj
+            # Coulomb-like: (io|kl) as matrix [(i,l),(o,k)]
+            ch["J"] = np.ascontiguousarray(eri[np.ix_(Pr, Pr, Sr, Sr)].astype(np.float64)
+                                           .transpose(0, 3, 1, 2).reshape(nP * nS, nP * nS))
+            # exchange-like: (il|ko) as matrix [(i,l),(o,k)]
+            ch["K"] = np.ascontiguousarray(eri[np.ix_(Pr, Sr, Sr, Pr)].astype(np.float64)
+                                           .transpose(0, 1, 3, 2).reshape(nP * nS, nP * nS))
+            # coupling to 1p: (im|jl) as matrix [(i,j,l), m]
+            ch["W"] = np.ascontiguousarray(eri[np.ix_(Pr, np.arange(n), Pr, Sr)].astype(np.float64)
+                                           .transpose(0, 2, 3, 1).reshape(nP * nP * nS, n))
+            self.channels.append(ch)
+        self.zero_isolated = zero_isolated
+
+    # -- helpers -------------------------------------------------------------------------------------------
+    @staticmethod
+    def _J(Jm, X, nP, nS):
+        """sum_ok A[(i,l),(o,k)] X[j,o,k] -> [i,j,l]; X has shape (nP, nP, nS, B)"""
+        B = X.shape[3]
+        Xr = X.transpose(1, 2, 0, 3).reshape(nP * nS, nP * B)                # [(o,k),(j,B)]
+        return (Jm @ Xr).reshape(nP, nS, nP, B).transpose(0, 2, 1, 3)        # [i,j,l,B]
+
+    def _matmat(self, Xin):
+        Xin = np.asarray(Xin, dtype=np.float64)
+        if Xin.ndim == 1:
+            Xin = Xin[:, None]
+        n, B = self.n, Xin.shape[1]
+        Y = np.zeros_like(Xin)
+        b = self.blocks
+        if "e1p" in b:
+            Y[:n] = self.eps[:, None] * Xin[:n]
+        x1p = Xin[:n]
+        y1p = np.zeros((n, B))
+        r2, r3 = np.sqrt(0.5), np.sqrt(3.0)
+        for ch in self.channels:
+            nP, nS, P = ch["nP"], ch["nS"], ch["P"]
+            ii, jj, ll, dg = ch["ii"], ch["jj"], ch["ll"], ch["diag"]
+            pos1 = n + 2 * ch["t"]
+            pos2 = pos1 + 1
+            x1, x2 = Xin[pos1], Xin[pos2]
+            # D1 amplitudes -> symmetric tensor X1 (includes s_mo and the 1/2 for the two orderings)
+            c1 = np.where(dg, r2, 0.5)[:, None]
+            X1 = np.zeros((nP, nP, nS, B))
+            X1[ii, jj, ll] = c1 * x1
+            X1[jj, ii, ll] = c1 * x1
+            # D2 amplitudes -> antisymmetric tensor X2 (D2 with i = j does not exist)
+            nd = ~dg
+            X2 = np.zeros((nP, nP, nS, B))
+            X2[ii[nd], jj[nd], ll[nd]] = 0.5 * x2[nd]
+            X2[jj[nd], ii[nd], ll[nd]] = -0.5 * x2[nd]
+            y1 = np.zeros((len(ii), B))
+            y2 = np.zeros((len(ii), B))
+            if "e3p" in b:
+                y1 += ch["e3"][:, None] * x1
+                y2 += np.where(dg & self.zero_isolated, 0.0, ch["e3"])[:, None] * x2
+            s_ij = np.where(dg, r2, 1.0)[:, None]
+            need1 = "D1D1" in b or "D1D2" in b
+            need2 = "D2D2" in b or "D1D2" in b
+            if need1:
+                K1 = self._J(ch["K"], X1, nP, nS)
+            if need2:
+                K2 = self._J(ch["K"], X2, nP, nS)
+            if "D1D1" in b:
+                Xp = np.zeros((len(ch["Lp"]), nS, B))
+                Xp[ch["pid"], ll] = c1 * x1
+                T1 = (ch["Lp"] @ Xp.reshape(len(Xp), nS * B)).reshape(len(Xp), nS, B)
+                Z = 2.0 * self._J(ch["J"], X1, nP, nS) - K1
+                F = -Z - Z.transpose(1, 0, 2, 3)
+                y1 += s_ij * P * (F[ii, jj, ll] + 2.0 * T1[ch["pid"], ll])
+            if "D2D2" in b:
+                Z = 2.0 * self._J(ch["J"], X2, nP, nS) - 3.0 * K2
+                F = Z - Z.transpose(1, 0, 2, 3)
+                y2_ = F[ii, jj, ll]
+                if len(ch["Lm"]):
+                    Xm = np.zeros((len(ch["Lm"]), nS, B))
+                    Xm[ch["qid"][nd], ll[nd]] = 0.5 * x2[nd]
+                    T2 = (ch["Lm"] @ Xm.reshape(len(Xm), nS * B)).reshape(len(Xm), nS, B)
+                    y2_ = y2_ + 2.0 * T2[ch["qid"], ll]
+                y2 += np.where(dg, 0.0, P)[:, None] * y2_
+            if "D1D2" in b:
+                y1 += s_ij * P * r3 * (K2 + K2.transpose(1, 0, 2, 3))[ii, jj, ll]
+                y2 += np.where(dg, 0.0, P)[:, None] * r3 * (K1.transpose(1, 0, 2, 3) - K1)[ii, jj, ll]
+            if "wing" in b:
+                Wx = (ch["W"] @ x1p).reshape(nP, nP, nS, B)                       # sum_m (im|jl) x_m
+                Wt = Wx.transpose(1, 0, 2, 3)
+                y1 += s_ij * r2 * (Wx + Wt)[ii, jj, ll]
+                y2 += np.where(dg, 0.0, np.sqrt(1.5))[:, None] * (Wx - Wt)[ii, jj, ll]
+                y1p += ch["W"].T @ (np.sqrt(2.0) * X1 + np.sqrt(6.0) * X2).reshape(nP * nP * nS, B)
+            Y[pos1] = y1
+            Y[pos2] = y2
+        Y[:n] += y1p
+        return Y
+
+    def _matvec(self, x):
+        return self._matmat(np.asarray(x).reshape(-1, 1)).ravel()
+
+    def _rmatvec(self, x):
+        return self._matvec(x)          # symmetric
+
+    def _adjoint(self):
+        return self
+
+    def toarray(self, chunk=256):
+        """Dense matrix, built column block by column block (for testing small systems)."""
+        N = self.shape[0]
+        out = np.empty((N, N))
+        for c in range(0, N, chunk):
+            E = np.zeros((N, min(chunk, N - c)))
+            E[c + np.arange(E.shape[1]), np.arange(E.shape[1])] = 1.0
+            out[:, c:c + E.shape[1]] = self._matmat(E)
+        return out
+
 
 # np.random.seed(42)
 
@@ -3101,6 +3284,33 @@ class MCDE():
     
     
 
+    def spinAdaptedMCDEOperator(self):
+        """
+        Matrix-free version of `spinAdaptedMCDESparse` (MCDE part, Appendix A): returns an `MCDEOperator`, a
+        `scipy.sparse.linalg.LinearOperator` with the same basis and ordering, which evaluates products H @ x from
+        the two-electron integrals without building the matrix. Memory is that of a few integral blocks (the largest
+        has nV**4 elements) instead of the matrix; construction takes seconds. Use it with `LanczosSpectrum`.
+
+        The three-particle space is `self.nspace` (spin-orbital configurations, e.g. from `g03spaceSelection`),
+        reduced to spatial configurations exactly as in `spinAdaptedMCDESparse`. All products are in float64 and no
+        elements are dropped (no `sparse_tol`). `self.nspace_spatials_MCDE` is set to the labels of all basis
+        states in basis order (also the decoupled D2 states with i = j, whose diagonal is zero if
+        `self.remove_single_values`).
+
+        Returns:
+            MCDEOperator of shape (nBas + 2 N3, nBas + 2 N3)
+        """
+        if getattr(self, "nspace", None) is None:
+            self.nspace = self.g03spaceSelection()
+        sp3 = np.asarray(self.nspace, dtype=np.int64).reshape(-1, 3) // 2
+        key = (sp3[:, 0] * self.nBas + sp3[:, 1]) * self.nBas + sp3[:, 2]
+        _, first = np.unique(key, return_index=True)
+        triples = sp3[np.sort(first)]
+        op = MCDEOperator(self.mo_en, self.eri_mo, self.nO, triples, zero_isolated=self.remove_single_values)
+        self.nspace_spatials_MCDE = MCDE.Nspace(np.arange(self.nBas), np.repeat(triples, 2, axis=0))
+        self.timed("Creating matrix-free spin-adapted MCDE operator", 2)
+        return op
+
     def spinAdaptedMCDESparseChunks(self,secondBorn=False):
         """
         Construct the spin-adapted dense MCDE effective Hamiltonian in chunks,
@@ -4024,7 +4234,10 @@ class MCDE():
 
     @staticmethod
     def _asFloat64(matrix):
-        """Matrix as float64 (CSR if sparse). A float32 matrix would be converted again in every product."""
+        """Matrix as float64 (CSR if sparse). A float32 matrix would be converted again in every product.
+        A `scipy.sparse.linalg.LinearOperator` (e.g. `MCDEOperator`) is returned unchanged."""
+        if isinstance(matrix, sp_linalg.LinearOperator):
+            return matrix
         if sp_sparse.issparse(matrix):
             m = matrix.tocsr()
             return m if m.dtype == np.float64 else m.astype(np.float64)
@@ -4085,6 +4298,74 @@ class MCDE():
         return a[:n], b[:n], (V[:n] if keep else None)
 
     @staticmethod
+    def _lanczosChainsBatched(H, S0, maxiter, tol, reorthogonalize=True, check=None):
+        """
+        Several independent Lanczos chains (one per column of the normalized start vectors S0, shape (M, p)) run in
+        lockstep, so that every step needs one product H @ [v_1 ... v_p] (efficient for sparse matrices and for
+        `MCDEOperator`). Each chain is mathematically identical to `_lanczosChain` with the same arguments: it stops
+        at breakdown (residual < tol), at maxiter, or when its spectrum has converged (`check`, see
+        `_lanczosChain`); its coefficients are then frozen while the others continue.
+
+        Returns:
+            list of (a, b) per chain
+        """
+        M, p = S0.shape
+        if reorthogonalize:
+            maxiter = min(maxiter, M)
+        a = np.zeros((maxiter, p))
+        b = np.zeros((maxiter, p))
+        V = np.empty((p, maxiter, M)) if reorthogonalize else None
+        v = np.array(S0, dtype=np.float64)
+        v_prev = np.zeros((M, p))
+        beta = np.zeros(p)
+        nsteps = np.zeros(p, dtype=int)
+        active = np.ones(p, dtype=bool)
+        A_prev = [None] * p
+        n_ok = np.zeros(p, dtype=int)
+        for k in range(maxiter):
+            if reorthogonalize:
+                V[:, k, :] = v.T
+            W = np.asarray(H @ v)
+            ak = np.einsum("mi,mi->i", v, W)
+            a[k, active] = ak[active]
+            nsteps[active] = k + 1
+            n = k + 1
+            if n == maxiter:
+                break
+            if check is not None and n % check[3] == 0:
+                for i in np.flatnonzero(active):
+                    A_now = MCDE.AA_Lanczos(check[0], check[1], a[:n, i], b[:n, i])[:, 1]
+                    if A_prev[i] is not None and np.abs(A_now - A_prev[i]).max() <= check[2] * A_now.max():
+                        n_ok[i] += 1
+                        if n_ok[i] >= 2:
+                            active[i] = False
+                    else:
+                        n_ok[i] = 0
+                    A_prev[i] = A_now
+                if not active.any():
+                    break
+            W -= ak * v
+            if k:
+                W -= beta * v_prev
+            if reorthogonalize:
+                for i in np.flatnonzero(active):
+                    Vi = V[i, :n]                                  # contiguous (n, M)
+                    wi = np.ascontiguousarray(W[:, i])
+                    for _ in range(2):
+                        wi -= (Vi @ wi) @ Vi
+                    W[:, i] = wi
+            bk = np.linalg.norm(W, axis=0)
+            stop = active & (bk < tol)
+            active &= ~stop
+            if not active.any():
+                break
+            beta = np.where(active, bk, 0.0)
+            b[k + 1, active] = bk[active]
+            v_prev = v
+            v = np.where(active, W / np.where(bk > 0, bk, 1.0), 0.0)
+        return [(a[:nsteps[i], i].copy(), b[:nsteps[i], i].copy()) for i in range(p)]
+
+    @staticmethod
     def connectedComponents(matrix, indices):
         """
         Groups the states `indices` by the connected components of the sparsity graph of `matrix`.
@@ -4104,7 +4385,7 @@ class MCDE():
             groups[labels[i]].append(int(i))
         return [(np.flatnonzero(labels == c), members) for c, members in groups.items()]
 
-    def LanczosBlock(self, matrix, starts, maxdim=None, returnLanczosVectors=False):
+    def LanczosBlock(self, matrix, starts, maxdim=None, returnLanczosVectors=False, deflationTol=1e-10):
         """
         Block Haydock-Lanczos algorithm from the unit vectors $|i\\rangle$, i in `starts` (one-particle states).
         It transforms `matrix` into a block tridiagonal matrix with diagonal blocks $A_k$ and off-diagonal blocks
@@ -4118,6 +4399,10 @@ class MCDE():
             starts  : indices of the start states (sequence of int)
             maxdim  : maximum number of Lanczos vectors; default M (int)
             returnLanczosVectors : also return the Lanczos vectors as rows (bool)
+            deflationTol : a new block vector is dropped when its singular value is below
+                          max(self.lanczos_tol, deflationTol * ||H||), with ||H|| estimated from the blocks so far.
+                          A purely absolute threshold would keep rounding noise as new directions when the
+                          Krylov space closes (e.g. for atoms, whose symmetry makes it small). (float)
 
         Returns:
             Ablocks : list of symmetric diagonal blocks, A_k of shape (p_k, p_k)
@@ -4136,6 +4421,7 @@ class MCDE():
         Ablocks, Bblocks = [], [np.zeros((p, 0))]
         n = 0
         Q_prev, B = None, None
+        hnorm = 0.0
         while True:
             pk = Q.shape[1]
             V[n:n + pk] = Q.T
@@ -4144,6 +4430,7 @@ class MCDE():
             A = Q.T @ W
             A = 0.5 * (A + A.T)
             Ablocks.append(A)
+            hnorm = max(hnorm, np.abs(A).max())
             if n >= maxdim:
                 break
             W -= Q @ A
@@ -4152,7 +4439,8 @@ class MCDE():
             for _ in range(2):
                 W -= V[:n].T @ (V[:n] @ W)
             U, S, Vh = np.linalg.svd(W, full_matrices=False)
-            keep = S > tol
+            hnorm = max(hnorm, S[0] if S.size else 0.0)
+            keep = S > max(tol, deflationTol * hnorm)
             if not keep.any():
                 break
             keep_n = min(int(keep.sum()), maxdim - n)
@@ -4217,7 +4505,7 @@ class MCDE():
                 T[off[k - 1]:off[k], off[k]:off[k + 1]] = B.T
         return T
 
-    def LanczosSpectrum(self,matrix,nbas,omega_array,eta,indices=None,weights=None,method="auto",convergenceTol=1e-8,checkEvery=100,orthogonalize=True,maxdim=None,blockMaxDim=20000,returnDiagonal=False):
+    def LanczosSpectrum(self,matrix,nbas,omega_array,eta,indices=None,weights=None,method="auto",convergenceTol=1e-8,checkEvery=100,orthogonalize=True,maxdim=None,blockMaxDim=20000,batchSize=None,memoryLimit=4e9,returnDiagonal=False):
         """
         One-particle spectral function, Eq. (11) with each diagonal element from Eq. (13):
 
@@ -4229,7 +4517,8 @@ class MCDE():
         different components are never coupled), and every component is treated with its own, smaller matrix.
         Basis states that cannot be reached from any of the start states are dropped.
 
-        method="auto" (default): "block" for coupled blocks of dimension <= `blockMaxDim`, "chains" for larger ones.
+        method="auto" (default): "block" for coupled blocks of dimension <= `blockMaxDim`, "chains" for larger ones
+            and for a matrix-free operator (which has no sparsity pattern to split the space into blocks).
         method="chains": one scalar Lanczos chain per start state |i>, evaluated with Eq. (13)
             (`AA_Lanczos`). A chain stops after `self.iterations` steps, when its residual drops below
             `self.lanczos_tol`, or - usually much earlier - when its spectrum on `omega_array` has converged to
@@ -4256,6 +4545,9 @@ class MCDE():
             checkEvery  : chains: steps between convergence checks (int)
             orthogonalize : chains: full reorthogonalization (True) or none (False) (bool)
             maxdim      : block: maximum number of Lanczos vectors per component, default: all (int)
+            batchSize   : chains: number of chains run in lockstep (one matrix-block product per step). Default: as
+                          many as fit in `memoryLimit` bytes of Lanczos vectors (all, without reorthogonalization) (int)
+            memoryLimit : chains: memory budget in bytes for the stored Lanczos vectors of a batch (float)
             returnDiagonal : also return a dict {i: A_ii(omega)} (bool)
 
         Returns:
@@ -4271,13 +4563,17 @@ class MCDE():
         total = np.zeros(omega_array.shape)
         diagonal = {}
         H = MCDE._asFloat64(matrix)
-        components = MCDE.connectedComponents(H, indices)
+        if isinstance(H, sp_linalg.LinearOperator):
+            components = [(np.arange(H.shape[0]), indices)]      # no stored sparsity pattern to split
+        else:
+            components = MCDE.connectedComponents(H, indices)
         self.verbose2(f"{len(components)} coupled block(s) of sizes {[len(s) for s, _ in components]} "
                       f"(full matrix: {H.shape[0]})")
         for states, members in components:
             Hc = H[states][:, states] if len(states) < H.shape[0] else H
             local = np.searchsorted(states, members)
-            use = method if method != "auto" else ("block" if len(states) <= blockMaxDim else "chains")
+            is_op = isinstance(Hc, sp_linalg.LinearOperator)
+            use = method if method != "auto" else ("block" if len(states) <= blockMaxDim and not is_op else "chains")
             if use == "block":
                 Ab, Bb = self.LanczosBlock(Hc, local, maxdim=maxdim)
                 self.verbose2(f"block Lanczos: {len(members)} start states, {sum(a.shape[0] for a in Ab)} Lanczos "
@@ -4286,14 +4582,23 @@ class MCDE():
                 for col, i in enumerate(members):
                     diagonal[i] = Aii[:, col]
             elif use == "chains":
-                for n, (i, li) in enumerate(zip(members, local)):
-                    s0 = np.zeros(len(states))
-                    s0[li] = 1.0
-                    check = None if convergenceTol is None else (omega_array, eta, convergenceTol, int(checkEvery))
-                    a, b, _ = MCDE._lanczosChain(Hc, s0, self.iterations, self.lanczos_tol,
-                                                 reorthogonalize=orthogonalize, store=False, check=check)
-                    self.verbose3(f"chain {n+1}/{len(members)} (state {i}): {len(a)} steps")
-                    diagonal[i] = MCDE.AA_Lanczos(omega_array, eta, a, b)[:, 1]
+                check = None if convergenceTol is None else (omega_array, eta, convergenceTol, int(checkEvery))
+                Mc = len(states)
+                if batchSize is not None:
+                    bs = int(batchSize)
+                elif orthogonalize:
+                    bs = int(memoryLimit // (8.0 * Mc * min(self.iterations, Mc)))
+                else:
+                    bs = len(members)
+                bs = max(1, min(bs, len(members)))
+                for c0 in range(0, len(members), bs):
+                    S0 = np.zeros((Mc, len(members[c0:c0 + bs])))
+                    S0[local[c0:c0 + bs], np.arange(S0.shape[1])] = 1.0
+                    res = MCDE._lanczosChainsBatched(Hc, S0, self.iterations, self.lanczos_tol,
+                                                     reorthogonalize=orthogonalize, check=check)
+                    for i, (a, b) in zip(members[c0:c0 + bs], res):
+                        self.verbose3(f"chain for state {i}: {len(a)} steps")
+                        diagonal[i] = MCDE.AA_Lanczos(omega_array, eta, a, b)[:, 1]
             else:
                 raise ValueError("method must be 'auto', 'block' or 'chains'")
             for i in members:
