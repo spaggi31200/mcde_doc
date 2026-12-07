@@ -37,11 +37,279 @@ SOFTWARE.
 import numpy as np
 import scipy.linalg
 import time
+import warnings
+import tempfile
 from scipy.sparse import lil_matrix, csr_matrix
+import scipy.sparse as sp_sparse
+import scipy.sparse.csgraph as sp_csgraph
+import scipy.sparse.linalg as sp_linalg
 from collections import defaultdict
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
+
+
+class MCDEOperator(sp_linalg.LinearOperator):
+    """
+    Matrix-free spin-adapted (3,1)-MCDE effective Hamiltonian (Appendix A of the MCDE paper, doublet channel).
+
+    The basis and its ordering are those of `MCDE.spinAdaptedMCDESparse`: the nBas one-particle states first, then for
+    every spatial three-particle configuration (i>=j, l) of `triples` the D1 state followed by the D2 state.
+    Instead of storing the matrix, a product H @ x is evaluated with the Kronecker deltas of Eq. (6) worked out
+    analytically: with the D1 (D2) amplitudes written as a tensor X1 (X2) symmetric (antisymmetric) in its first two
+    indices, every three-particle block reduces to three contractions with the two-electron integrals,
+
+        T[i,j,l] = sum_mo (im|jo) X[m,o,l]          (delta_lk terms)
+        J[i,j,l] = sum_ok (io|kl) X[j,o,k]          (delta_mj, delta_io, delta_oj, delta_im terms)
+        K[i,j,l] = sum_ok (il|ko) X[j,o,k]
+
+    done separately for the 2h1p (i,j occupied, l virtual) and 2p1h (i,j virtual, l occupied) channels, which do not
+    couple. With x1 = D1 and x2 = D2 amplitudes, P = +1 (2p1h) or -1 (2h1p), s_ij = 1/sqrt(2)**delta_ij:
+
+        (H x)_D1 = e3p x1 + s_ij P [2 T1 - (2J1 - K1)_ij - (2J1 - K1)_ji + sqrt(3) (K2_ij + K2_ji)] + coupling to 1p
+        (H x)_D2 = e3p x2 +      P [2 T2 + (2J2 - 3K2)_ij - (2J2 - 3K2)_ji + sqrt(3) (K1_ji - K1_ij)] + coupling to 1p
+
+    The cost of a product is of the order of the number of nonzero matrix elements, but no matrix is built or stored,
+    and the contractions run as dense matrix-matrix products (BLAS-3). `matmat` treats blocks of vectors at once.
+
+    Parameters:
+        mo_en   : orbital energies (nBas,)
+        eri     : two-electron integrals in chemist's notation (pq|rs), shape (nBas,)*4
+        nO      : number of occupied spatial orbitals
+        triples : spatial three-particle configurations (i, j, l), i >= j, in basis order (sequence of 3-tuples)
+        zero_isolated : if True, the decoupled D2 states with i = j get a zero diagonal (as
+                  `remove_single_values=True` does for the stored matrix), otherwise e_i + e_j - e_l
+        blocks  : subset of {"e1p", "e3p", "wing", "D1D1", "D2D2", "D1D2"}; default all (the MCDE Hamiltonian).
+                  {"e1p", "e3p", "wing"} gives the second-Born effective Hamiltonian.
+        virtual_shift : added to the energies of virtual orbitals in the three-particle diagonal only (as
+                  `shift_virtual_energy` in the second-Born part of `spinAdaptedMCDESparse`)
+        one_particle : orbitals in the one-particle block (default all, in order); used by `restrict`
+    """
+
+    def __init__(self, mo_en, eri, nO, triples, zero_isolated=True, blocks=None, virtual_shift=0.0,
+                 one_particle=None):
+        n = len(mo_en)
+        self.nBas = n
+        self.orbs = np.arange(n) if one_particle is None else np.asarray(one_particle, dtype=np.int64)
+        self.n = n1 = len(self.orbs)                    # size of the one-particle block
+        self.eri, self.mo_en, self.virtual_shift = eri, mo_en, virtual_shift
+        self.init_blocks = blocks
+        self.nO = nO
+        self.eps = np.asarray(mo_en, dtype=np.float64)
+        self.blocks = set(blocks) if blocks is not None else {"e1p", "e3p", "wing", "D1D1", "D2D2", "D1D2"}
+        trip = np.asarray(triples, dtype=np.int64).reshape(-1, 3)
+        self.triples = trip
+        dim = n1 + 2 * len(trip)
+        super().__init__(dtype=np.float64, shape=(dim, dim))
+        eri = np.asarray(eri)
+        occ, vir = np.arange(nO), np.arange(nO, n)
+        self.channels = []
+        for P_sign, Pr, Sr in ((-1.0, occ, vir), (1.0, vir, occ)):          # 2h1p, 2p1h
+            i, j, l = trip[:, 0], trip[:, 1], trip[:, 2]
+            sel = np.isin(i, Pr) & np.isin(j, Pr) & np.isin(l, Sr)
+            t = np.flatnonzero(sel)
+            if t.size == 0:
+                continue
+            nP, nS, p0, s0 = len(Pr), len(Sr), Pr[0], Sr[0]
+            ii, jj, ll = i[t] - p0, j[t] - p0, l[t] - s0
+            if np.any(ii < jj):
+                raise ValueError("three-particle configurations must have i >= j")
+            e_sh = self.eps + np.where(np.arange(n) >= nO, virtual_shift, 0.0)
+            ch = dict(P=P_sign, nP=nP, nS=nS, t=t, ii=ii, jj=jj, ll=ll, diag=(ii == jj),
+                      e3=e_sh[i[t]] + e_sh[j[t]] - e_sh[l[t]])
+            # ladder in packed pair form (X1 symmetric, X2 antisymmetric in (m,o); only i >= j is needed):
+            #   T1[i>=j] = sum_{m>=o} Lp[(ij),(mo)] X1[m,o],  Lp = (im|jo) + (io|jm) for m>o, (im|jm) for m=o
+            #   T2[i>j]  = sum_{m>o}  Lm[(ij),(mo)] X2[m,o],  Lm = (im|jo) - (io|jm)
+            G = eri[np.ix_(Pr, Pr, Pr, Pr)].astype(np.float64).transpose(0, 2, 1, 3)      # G[i,j,m,o] = (im|jo)
+            pi, pj = np.tril_indices(nP)                                                  # pairs i >= j
+            qi, qj = np.tril_indices(nP, -1)                                              # pairs i > j
+            ch["Lp"] = (G[pi[:, None], pj[:, None], pi[None, :], pj[None, :]]
+                        + np.where(pi != pj, 1.0, 0.0)[None, :] * G[pi[:, None], pj[:, None], pj[None, :], pi[None, :]])
+            ch["Lm"] = (G[qi[:, None], qj[:, None], qi[None, :], qj[None, :]]
+                        - G[qi[:, None], qj[:, None], qj[None, :], qi[None, :]])
+            del G
+            ch["pid"] = ii * (ii + 1) // 2 + jj                                           # index of (i>=j) in pi,pj
+            ch["qid"] = np.where(ii > jj, ii * (ii - 1) // 2 + jj, 0)                     # index of (i>j) in qi,qj
+            # Coulomb-like: (io|kl) as matrix [(i,l),(o,k)]
+            ch["J"] = np.ascontiguousarray(eri[np.ix_(Pr, Pr, Sr, Sr)].astype(np.float64)
+                                           .transpose(0, 3, 1, 2).reshape(nP * nS, nP * nS))
+            # exchange-like: (il|ko) as matrix [(i,l),(o,k)]
+            ch["K"] = np.ascontiguousarray(eri[np.ix_(Pr, Sr, Sr, Pr)].astype(np.float64)
+                                           .transpose(0, 1, 3, 2).reshape(nP * nS, nP * nS))
+            # coupling to 1p: (im|jl) as matrix [(i,j,l), m]
+            ch["W"] = np.ascontiguousarray(eri[np.ix_(Pr, self.orbs, Pr, Sr)].astype(np.float64)
+                                           .transpose(0, 2, 3, 1).reshape(nP * nP * nS, n1))
+            self.channels.append(ch)
+        self.zero_isolated = zero_isolated
+
+    # -- helpers -------------------------------------------------------------------------------------------
+    @staticmethod
+    def _J(Jm, X, nP, nS):
+        """sum_ok A[(i,l),(o,k)] X[j,o,k] -> [i,j,l]; X has shape (nP, nP, nS, B)"""
+        B = X.shape[3]
+        Xr = X.transpose(1, 2, 0, 3).reshape(nP * nS, nP * B)                # [(o,k),(j,B)]
+        return (Jm @ Xr).reshape(nP, nS, nP, B).transpose(0, 2, 1, 3)        # [i,j,l,B]
+
+    def _matmat(self, Xin):
+        Xin = np.asarray(Xin, dtype=np.float64)
+        if Xin.ndim == 1:
+            Xin = Xin[:, None]
+        n, B = self.n, Xin.shape[1]
+        Y = np.zeros_like(Xin)
+        b = self.blocks
+        if "e1p" in b:
+            Y[:n] = self.eps[self.orbs][:, None] * Xin[:n]
+        x1p = Xin[:n]
+        y1p = np.zeros((n, B))
+        r2, r3 = np.sqrt(0.5), np.sqrt(3.0)
+        for ch in self.channels:
+            nP, nS, P = ch["nP"], ch["nS"], ch["P"]
+            ii, jj, ll, dg = ch["ii"], ch["jj"], ch["ll"], ch["diag"]
+            pos1 = n + 2 * ch["t"]
+            pos2 = pos1 + 1
+            x1, x2 = Xin[pos1], Xin[pos2]
+            # D1 amplitudes -> symmetric tensor X1 (includes s_mo and the 1/2 for the two orderings)
+            c1 = np.where(dg, r2, 0.5)[:, None]
+            X1 = np.zeros((nP, nP, nS, B))
+            X1[ii, jj, ll] = c1 * x1
+            X1[jj, ii, ll] = c1 * x1
+            # D2 amplitudes -> antisymmetric tensor X2 (D2 with i = j does not exist)
+            nd = ~dg
+            X2 = np.zeros((nP, nP, nS, B))
+            X2[ii[nd], jj[nd], ll[nd]] = 0.5 * x2[nd]
+            X2[jj[nd], ii[nd], ll[nd]] = -0.5 * x2[nd]
+            y1 = np.zeros((len(ii), B))
+            y2 = np.zeros((len(ii), B))
+            if "e3p" in b:
+                y1 += ch["e3"][:, None] * x1
+                y2 += np.where(dg & self.zero_isolated, 0.0, ch["e3"])[:, None] * x2
+            s_ij = np.where(dg, r2, 1.0)[:, None]
+            need1 = "D1D1" in b or "D1D2" in b
+            need2 = "D2D2" in b or "D1D2" in b
+            if need1:
+                K1 = self._J(ch["K"], X1, nP, nS)
+            if need2:
+                K2 = self._J(ch["K"], X2, nP, nS)
+            if "D1D1" in b:
+                Xp = np.zeros((len(ch["Lp"]), nS, B))
+                Xp[ch["pid"], ll] = c1 * x1
+                T1 = (ch["Lp"] @ Xp.reshape(len(Xp), nS * B)).reshape(len(Xp), nS, B)
+                Z = 2.0 * self._J(ch["J"], X1, nP, nS) - K1
+                F = -Z - Z.transpose(1, 0, 2, 3)
+                y1 += s_ij * P * (F[ii, jj, ll] + 2.0 * T1[ch["pid"], ll])
+            if "D2D2" in b:
+                Z = 2.0 * self._J(ch["J"], X2, nP, nS) - 3.0 * K2
+                F = Z - Z.transpose(1, 0, 2, 3)
+                y2_ = F[ii, jj, ll]
+                if len(ch["Lm"]):
+                    Xm = np.zeros((len(ch["Lm"]), nS, B))
+                    Xm[ch["qid"][nd], ll[nd]] = 0.5 * x2[nd]
+                    T2 = (ch["Lm"] @ Xm.reshape(len(Xm), nS * B)).reshape(len(Xm), nS, B)
+                    y2_ = y2_ + 2.0 * T2[ch["qid"], ll]
+                y2 += np.where(dg, 0.0, P)[:, None] * y2_
+            if "D1D2" in b:
+                y1 += s_ij * P * r3 * (K2 + K2.transpose(1, 0, 2, 3))[ii, jj, ll]
+                y2 += np.where(dg, 0.0, P)[:, None] * r3 * (K1.transpose(1, 0, 2, 3) - K1)[ii, jj, ll]
+            if "wing" in b:
+                Wx = (ch["W"] @ x1p).reshape(nP, nP, nS, B)                       # sum_m (im|jl) x_m
+                Wt = Wx.transpose(1, 0, 2, 3)
+                y1 += s_ij * r2 * (Wx + Wt)[ii, jj, ll]
+                y2 += np.where(dg, 0.0, np.sqrt(1.5))[:, None] * (Wx - Wt)[ii, jj, ll]
+                y1p += ch["W"].T @ (np.sqrt(2.0) * X1 + np.sqrt(6.0) * X2).reshape(nP * nP * nS, B)
+            Y[pos1] = y1
+            Y[pos2] = y2
+        Y[:n] += y1p
+        return Y
+
+    def _matvec(self, x):
+        return self._matmat(np.asarray(x).reshape(-1, 1)).ravel()
+
+    def _rmatvec(self, x):
+        return self._matvec(x)          # symmetric
+
+    def _adjoint(self):
+        return self
+
+    def orbitalClasses(self, tol=1e-9):
+        """
+        Symmetry classes of the orbitals, found from the integrals without point-group input: (pq|rr) and
+        (pr|qr) vanish by symmetry unless p and q transform alike, so orbitals connected by such an integral larger
+        than tol * max|(pq|rs)| are in the same class. For an abelian point group the classes are the irreducible
+        representations; for an atom they are at least the parities. (Returns an int label per orbital.)
+        """
+        eri = self.eri
+        d = np.arange(self.nBas)
+        M = (np.abs(eri[:, :, d, d]).max(axis=2)                       # max_r |(pq|rr)|
+             + np.abs(np.einsum("prqr->pqr", eri)).max(axis=2))        # max_r |(pr|qr)|
+        graph = sp_sparse.csr_matrix(M > tol * np.abs(eri).max())
+        _, labels = sp_csgraph.connected_components(graph, directed=False)
+        return labels
+
+    def couplingBlocks(self, tol=1e-9, seed=0):
+        """
+        Independent blocks of the operator (symmetry blocks), found without building the matrix.
+        Basis states are grouped by the symmetry classes of their orbitals (`orbitalClasses`): the one-particle
+        state m by class(m), both spin-adapted states of a configuration (i,j,l) by (class(i), class(j), class(l)).
+        One product of the operator with a random vector per group shows which groups are coupled; the connected
+        groups form the independent blocks. Blocks without one-particle states do not contribute to the spectrum
+        and are dropped.
+
+        Returns:
+            list of (states, orbitals): sorted basis indices of a block and the one-particle states (basis indices
+            0..n-1) it contains
+        """
+        n = self.n
+        cls = self.orbitalClasses(tol)
+        t = self.triples
+        key1 = [("1", int(cls[o])) for o in self.orbs]
+        key3 = [("3", int(cls[a]), int(cls[b]), int(cls[c])) for a, b, c in t]
+        keys = sorted(set(key1) | set(key3))
+        kid = {k: i for i, k in enumerate(keys)}
+        group = np.empty(self.shape[0], dtype=np.int64)
+        group[:n] = [kid[k] for k in key1]
+        g3 = np.array([kid[k] for k in key3], dtype=np.int64)
+        group[n::2] = g3
+        group[n + 1::2] = g3
+        nb = len(keys)
+        X = np.zeros((self.shape[0], nb))
+        X[np.arange(self.shape[0]), group] = np.random.default_rng(seed).standard_normal(self.shape[0])
+        Y = self._matmat(X)
+        S = np.zeros((nb, nb))
+        np.add.at(S, group, Y ** 2)
+        S = np.sqrt(S)
+        A = (S > tol * S.max()) | (S.T > tol * S.max()) | np.eye(nb, dtype=bool)
+        _, comp = sp_csgraph.connected_components(sp_sparse.csr_matrix(A), directed=False)
+        blocks = []
+        for c in np.unique(comp):
+            states = np.flatnonzero(comp[group] == c)
+            orbitals = states[states < n]
+            if orbitals.size:
+                blocks.append((states, orbitals))
+        return blocks
+
+    def restrict(self, states):
+        """
+        The operator restricted to the basis states `states` (sorted; for each configuration both its D1 and D2
+        state or neither), as a new `MCDEOperator` whose basis is these states in the same order.
+        """
+        states = np.asarray(states, dtype=np.int64)
+        n = self.n
+        orbs = self.orbs[states[states < n]]
+        t3 = (states[states >= n] - n) // 2
+        t3 = np.unique(t3)
+        return MCDEOperator(self.mo_en, self.eri, self.nO, self.triples[t3], zero_isolated=self.zero_isolated,
+                            blocks=self.init_blocks, virtual_shift=self.virtual_shift, one_particle=orbs)
+
+    def toarray(self, chunk=256):
+        """Dense matrix, built column block by column block (for testing small systems)."""
+        N = self.shape[0]
+        out = np.empty((N, N))
+        for c in range(0, N, chunk):
+            E = np.zeros((N, min(chunk, N - c)))
+            E[c + np.arange(E.shape[1]), np.arange(E.shape[1])] = 1.0
+            out[:, c:c + E.shape[1]] = self._matmat(E)
+        return out
+
 
 # np.random.seed(42)
 
@@ -224,21 +492,10 @@ class MCDE():
             
             # Step 5: Remove stored zeros
             A.eliminate_zeros()
-            
-            # print("bing")
-            d1=[]
-            d3=[]
-            #spaceObj.stats()
-            for x,v in enumerate(isolated_diag_mask):
-                if v:
-                    continue
-                if x>=len(spaceObj.d1):
-                    d3.append(spaceObj.v(x))
-                else:
-                    d1.append(spaceObj.v(x))
-                    
-            # print(len(isolated_diag_mask))
-            return A,MCDE.Nspace(np.array(d1), np.array(d3))
+
+            # The isolated rows stay in the matrix (only their diagonal is zeroed), so the labels of all rows are
+            # kept: removing them here shifted the label of every later row (wrong peak assignments).
+            return A, spaceObj
             
     def __init__(self,nBas,nO,moEn,erimo,verbose=0):
        
@@ -3098,6 +3355,44 @@ class MCDE():
     
     
 
+    def spinAdaptedMCDEOperator(self, secondBorn=False):
+        """
+        Matrix-free version of `spinAdaptedMCDESparse` (MCDE part, Appendix A): returns an `MCDEOperator`, a
+        `scipy.sparse.linalg.LinearOperator` with the same basis and ordering, which evaluates products H @ x from
+        the two-electron integrals without building the matrix. Memory is that of a few integral blocks (the largest
+        has nV**4 elements) instead of the matrix; construction takes seconds. Use it with `LanczosSpectrum`.
+
+        The three-particle space is `self.nspace` (spin-orbital configurations, e.g. from `g03spaceSelection`),
+        reduced to spatial configurations exactly as in `spinAdaptedMCDESparse`. All products are in float64 and no
+        elements are dropped (no `sparse_tol`). `self.nspace_spatials_MCDE` is set to the labels of all basis
+        states in basis order (also the decoupled D2 states with i = j, whose diagonal is zero if
+        `self.remove_single_values`).
+
+        Parameters:
+            secondBorn : if True, the second-Born effective Hamiltonian (no three-particle interaction, virtual
+                         energies shifted by `self.shift_virtual_energy` in the three-particle diagonal), as built by
+                         `spinAdaptedMCDESparseOrig(True)` (`spinAdaptedMCDESparse` ignores secondBorn) (bool)
+
+        Returns:
+            MCDEOperator of shape (nBas + 2 N3, nBas + 2 N3)
+        """
+        if getattr(self, "nspace", None) is None:
+            self.nspace = self.g03spaceSelection()
+        sp3 = np.asarray(self.nspace, dtype=np.int64).reshape(-1, 3) // 2
+        key = (sp3[:, 0] * self.nBas + sp3[:, 1]) * self.nBas + sp3[:, 2]
+        _, first = np.unique(key, return_index=True)
+        triples = sp3[np.sort(first)]
+        if secondBorn:
+            op = MCDEOperator(self.mo_en, self.eri_mo, self.nO, triples, zero_isolated=self.remove_single_values,
+                              blocks=["e1p", "e3p", "wing"], virtual_shift=self.shift_virtual_energy)
+        else:
+            op = MCDEOperator(self.mo_en, self.eri_mo, self.nO, triples, zero_isolated=self.remove_single_values)
+        self.nspace_spatials_MCDE = MCDE.Nspace(np.arange(self.nBas), np.repeat(triples, 2, axis=0))
+        if secondBorn:
+            self.nspace_spatials_SB = self.nspace_spatials_MCDE
+        self.timed("Creating matrix-free spin-adapted MCDE operator", 2)
+        return op
+
     def spinAdaptedMCDESparseChunks(self,secondBorn=False):
         """
         Construct the spin-adapted dense MCDE effective Hamiltonian in chunks,
@@ -3972,11 +4267,563 @@ class MCDE():
         self.timed("Calculation of eigenvectors", 3)
         return evals,evecs
     
-    def LanczosAlgorithm(self,matrix,nbas):
+    def lanczosStartVector(self,length,nbas,start=None):
+        """
+        Builds the normalized start vector $\\psi_0$ of a Haydock-Lanczos chain (zero three-particle part).
+
+        Parameters:
+            length : dimension M of the effective Hamiltonian (int)
+            nbas   : number of one-particle basis states (int)
+            start  : int i -> unit vector |i> (gives the diagonal element A_ii);
+                     array of length nbas or M -> that vector, normalized;
+                     None -> legacy uniform vector over the one-particle states. The legacy vector gives
+                     N^-1 sum_ij G_ij, which contains off-diagonal elements and depends on the arbitrary
+                     signs of the orbitals; it is NOT the spectral function sum_i A_ii.
+
+        Returns:
+            s0 : normalized start vector (shape: (M,))
+        """
+        s0 = np.zeros(length)
+        if start is None:
+            warnings.warn("Lanczos started from the uniform one-particle vector: the continued fraction is "
+                          "N^-1 sum_ij G_ij, not the spectral function sum_i A_ii. Use LanczosSpectrum for the latter.",
+                          stacklevel=3)
+            s0[:nbas] = 1
+        elif np.ndim(start) == 0:
+            i = int(start)
+            if not 0 <= i < length:
+                raise ValueError(f"start index {i} outside 0..{length-1}")
+            s0[i] = 1
+        else:
+            v = np.asarray(start, dtype=float).ravel()
+            if v.size == nbas:
+                s0[:nbas] = v
+            elif v.size == length:
+                s0[:] = v
+            else:
+                raise ValueError(f"start vector has length {v.size}, expected {nbas} or {length}")
+        norm = np.linalg.norm(s0)
+        if norm == 0:
+            raise ValueError("start vector is zero")
+        return s0 / norm
+
+    @staticmethod
+    def _lanczosEarlyReturn(acoeff,bcoeff,lanczosBasis,returnLanczosVectors=False):
+        """Return value of a Lanczos chain that terminates after its first vector (b_1 = 0)."""
+        if returnLanczosVectors:
+            return acoeff[:1], bcoeff[:1], lanczosBasis[:1]
+        return acoeff[:1], bcoeff[:1]
+
+    @staticmethod
+    def _asFloat64(matrix):
+        """Matrix as float64 (CSR if sparse). A float32 matrix would be converted again in every product.
+        A `scipy.sparse.linalg.LinearOperator` (e.g. `MCDEOperator`) is returned unchanged."""
+        if isinstance(matrix, sp_linalg.LinearOperator):
+            return matrix
+        if sp_sparse.issparse(matrix):
+            m = matrix.tocsr()
+            return m if m.dtype == np.float64 else m.astype(np.float64)
+        return np.asarray(matrix, dtype=np.float64)
+
+    @staticmethod
+    def _lanczosChain(H, s0, maxiter, tol, reorthogonalize=True, store=False, check=None):
+        """
+        Core Lanczos recursion from the normalized vector `s0`.
+
+        Returns a (length n), b (length n, b[0] = 0) and, if `store` or `reorthogonalize`, the Lanczos vectors (n, M).
+        With `reorthogonalize`, every new vector is orthogonalized against all previous ones by classical
+        Gram-Schmidt applied twice (BLAS matrix-vector products), and the chain length is at most M.
+        `check` = (omega_array, eta, rtol, every): every `every` steps the continued fraction is evaluated on
+        omega_array; the chain stops when two consecutive evaluations both changed by less than
+        rtol * max(A) (spectrum converged at this broadening and on this grid).
+        """
+        M = H.shape[0]
+        if reorthogonalize:
+            maxiter = min(maxiter, M)
+        a = np.zeros(maxiter)
+        b = np.zeros(maxiter)
+        keep = reorthogonalize or store
+        V = np.empty((maxiter, M)) if keep else None   # pages are only touched when written
+        v = np.array(s0, dtype=np.float64)
+        v_prev = np.zeros(M)
+        beta = 0.0
+        n = 0
+        A_prev, n_ok = None, 0
+        for k in range(maxiter):
+            if keep:
+                V[k] = v
+            w = H @ v
+            a[k] = v @ w
+            n = k + 1
+            if n == maxiter:
+                break
+            if check is not None and n % check[3] == 0:
+                A_now = MCDE.AA_Lanczos(check[0], check[1], a[:n], b[:n])[:, 1]
+                if A_prev is not None and np.abs(A_now - A_prev).max() <= check[2] * A_now.max():
+                    n_ok += 1
+                    if n_ok >= 2:
+                        break
+                else:
+                    n_ok = 0
+                A_prev = A_now
+            w -= a[k] * v
+            if k:
+                w -= beta * v_prev
+            if reorthogonalize:
+                for _ in range(2):
+                    w -= V[:n].T @ (V[:n] @ w)
+            beta = np.linalg.norm(w)
+            if beta < tol:
+                break
+            b[k + 1] = beta
+            v_prev, v = v, w / beta
+        return a[:n], b[:n], (V[:n] if keep else None)
+
+    @staticmethod
+    def _lanczosChainsBatched(H, S0, maxiter, tol, reorthogonalize=True, check=None):
+        """
+        Several independent Lanczos chains (one per column of the normalized start vectors S0, shape (M, p)) run in
+        lockstep, so that every step needs one product H @ [v_1 ... v_p] (efficient for sparse matrices and for
+        `MCDEOperator`). Each chain is mathematically identical to `_lanczosChain` with the same arguments: it stops
+        at breakdown (residual < tol), at maxiter, or when its spectrum has converged (`check`, see
+        `_lanczosChain`); its coefficients are then frozen while the others continue.
+
+        Returns:
+            list of (a, b, converged) per chain; converged is False if the chain reached maxiter while a
+            convergence check was requested
+        """
+        M, p = S0.shape
+        if reorthogonalize:
+            maxiter = min(maxiter, M)
+        a = np.zeros((maxiter, p))
+        b = np.zeros((maxiter, p))
+        V = np.empty((p, maxiter, M)) if reorthogonalize else None
+        v = np.array(S0, dtype=np.float64)
+        v_prev = np.zeros((M, p))
+        beta = np.zeros(p)
+        nsteps = np.zeros(p, dtype=int)
+        active = np.ones(p, dtype=bool)
+        A_prev = [None] * p
+        n_ok = np.zeros(p, dtype=int)
+        for k in range(maxiter):
+            if reorthogonalize:
+                V[:, k, :] = v.T
+            W = np.asarray(H @ v)
+            ak = np.einsum("mi,mi->i", v, W)
+            a[k, active] = ak[active]
+            nsteps[active] = k + 1
+            n = k + 1
+            if n == maxiter:
+                break
+            if check is not None and n % check[3] == 0:
+                for i in np.flatnonzero(active):
+                    A_now = MCDE.AA_Lanczos(check[0], check[1], a[:n, i], b[:n, i])[:, 1]
+                    if A_prev[i] is not None and np.abs(A_now - A_prev[i]).max() <= check[2] * A_now.max():
+                        n_ok[i] += 1
+                        if n_ok[i] >= 2:
+                            active[i] = False
+                    else:
+                        n_ok[i] = 0
+                    A_prev[i] = A_now
+                if not active.any():
+                    break
+            W -= ak * v
+            if k:
+                W -= beta * v_prev
+            if reorthogonalize:
+                for i in np.flatnonzero(active):
+                    Vi = V[i, :n]                                  # contiguous (n, M)
+                    wi = np.ascontiguousarray(W[:, i])
+                    for _ in range(2):
+                        wi -= (Vi @ wi) @ Vi
+                    W[:, i] = wi
+            bk = np.linalg.norm(W, axis=0)
+            stop = active & (bk < tol)
+            active &= ~stop
+            if not active.any():
+                break
+            beta = np.where(active, bk, 0.0)
+            b[k + 1, active] = bk[active]
+            v_prev = v
+            v = np.where(active, W / np.where(bk > 0, bk, 1.0), 0.0)
+        unconverged = active if check is not None else np.zeros(p, dtype=bool)
+        return [(a[:nsteps[i], i].copy(), b[:nsteps[i], i].copy(), not unconverged[i]) for i in range(p)]
+
+    @staticmethod
+    def connectedComponents(matrix, indices):
+        """
+        Groups the states `indices` by the connected components of the sparsity graph of `matrix`.
+        States in different components are not coupled by the Hamiltonian at any order, so G_ij = 0 between them
+        and each component can be treated separately.
+
+        Returns:
+            list of (states, members): `states` are all basis states of a component that contains at least one of
+            `indices` (sorted array), `members` are the entries of `indices` in that component.
+        """
+        m = sp_sparse.csr_matrix(matrix)
+        graph = sp_sparse.csr_matrix((np.asarray(m.data != 0, dtype=np.int8), m.indices, m.indptr), shape=m.shape)
+        graph.eliminate_zeros()
+        _, labels = sp_csgraph.connected_components(graph, directed=False)
+        groups = defaultdict(list)
+        for i in indices:
+            groups[labels[i]].append(int(i))
+        return [(np.flatnonzero(labels == c), members) for c, members in groups.items()]
+
+    def LanczosBlock(self, matrix, starts, maxdim=None, returnLanczosVectors=False, deflationTol=1e-10, vectorsOnDisk=None):
+        """
+        Block Haydock-Lanczos algorithm from the unit vectors $|i\\rangle$, i in `starts` (one-particle states).
+        It transforms `matrix` into a block tridiagonal matrix with diagonal blocks $A_k$ and off-diagonal blocks
+        $B_k$ such that the first block of its resolvent is $G_{ij}(z)$ for all i, j in `starts`.
+        Blocks shrink (deflation) when the new block vectors are linearly dependent; the recursion stops when the
+        residual block vanishes (norm < `self.lanczos_tol`, invariant subspace found) or when `maxdim` Lanczos
+        vectors have been generated. Full reorthogonalization (classical Gram-Schmidt applied twice).
+
+        Parameters:
+            matrix  : effective Hamiltonian, `scipy.sparse` matrix or numpy array (shape: (M,M))
+            starts  : indices of the start states (sequence of int)
+            maxdim  : maximum number of Lanczos vectors; default M (int)
+            returnLanczosVectors : also return the Lanczos vectors as rows (bool)
+            deflationTol : a new block vector is dropped when its singular value is below
+                          max(self.lanczos_tol, deflationTol * ||H||), with ||H|| estimated from the blocks so far.
+                          A purely absolute threshold would keep rounding noise as new directions when the
+                          Krylov space closes (e.g. for atoms, whose symmetry makes it small). (float)
+            vectorsOnDisk : keep the Lanczos vectors in a temporary file-backed array (np.memmap) instead of memory.
+                          The operating system keeps them in RAM while they are used, but can release that memory
+                          later (e.g. while the Lanczos matrix is diagonalized). Default: when they need more than
+                          1 GB. The file is deleted when the array is no longer used. (bool or None)
+
+        Returns:
+            Ablocks : list of symmetric diagonal blocks, A_k of shape (p_k, p_k)
+            Bblocks : list of off-diagonal blocks, B_k of shape (p_k, p_{k-1}); B_0 is an empty (p_0, 0) array
+            lv (optional) : Lanczos vectors as rows, shape (sum_k p_k, M)
+        """
+        H = MCDE._asFloat64(matrix)
+        M = H.shape[0]
+        starts = [int(i) for i in starts]
+        p = len(starts)
+        maxdim = M if maxdim is None else min(int(maxdim), M)
+        tol = self.lanczos_tol
+        if vectorsOnDisk is None:
+            vectorsOnDisk = 8.0 * maxdim * M > 1e9
+        if vectorsOnDisk:
+            V = np.memmap(tempfile.TemporaryFile(), dtype=np.float64, mode="w+", shape=(maxdim, M))
+        else:
+            V = np.empty((maxdim, M))
+        Q = np.zeros((M, p))
+        Q[starts, np.arange(p)] = 1.0
+        Ablocks, Bblocks = [], [np.zeros((p, 0))]
+        n = 0
+        Q_prev, B = None, None
+        hnorm = 0.0
+        while True:
+            pk = Q.shape[1]
+            V[n:n + pk] = Q.T
+            n += pk
+            W = np.asarray(H @ Q)
+            A = Q.T @ W
+            A = 0.5 * (A + A.T)
+            Ablocks.append(A)
+            hnorm = max(hnorm, np.abs(A).max())
+            if n >= maxdim:
+                break
+            W -= Q @ A
+            if Q_prev is not None:
+                W -= Q_prev @ B.T
+            for _ in range(2):
+                W -= V[:n].T @ (V[:n] @ W)
+            U, S, Vh = np.linalg.svd(W, full_matrices=False)
+            hnorm = max(hnorm, S[0] if S.size else 0.0)
+            keep = S > max(tol, deflationTol * hnorm)
+            if not keep.any():
+                break
+            keep_n = min(int(keep.sum()), maxdim - n)
+            Q_prev, Q = Q, np.ascontiguousarray(U[:, :keep_n])
+            B = S[:keep_n, None] * Vh[:keep_n]          # (p_{k+1}, p_k)
+            Bblocks.append(B)
+        if len(Bblocks) > len(Ablocks):
+            Bblocks = Bblocks[:len(Ablocks)]
+        if returnLanczosVectors:
+            return Ablocks, Bblocks, V[:n]
+        return Ablocks, Bblocks
+
+    @staticmethod
+    def blockRitz(Ablocks, Bblocks):
+        """
+        Eigenvalues (Ritz values) theta and eigenvectors U of the block tridiagonal Lanczos matrix T.
+        With the Lanczos vectors lv (rows), lv.T @ U are the corresponding (Ritz) eigenvectors of the effective
+        Hamiltonian, Eq. (14) of the MCDE paper; when the Krylov space is exhausted they are exact eigenvectors.
+        """
+        # dense solver, overwriting T (a banded solver needs more workspace for all eigenvectors)
+        return scipy.linalg.eigh(MCDE.blockTridiagonal(Ablocks, Bblocks), overwrite_a=True, check_finite=False)
+
+    @staticmethod
+    def AA_BlockLanczos(omega_array, eta, Ablocks, Bblocks, ritz=None):
+        """
+        Diagonal spectral functions from a block Lanczos recursion. They equal the matrix continued fraction
+
+        \\[
+        G(z) = \\left[z - A_0 - B_1^T \\left[z - A_1 - B_2^T [z - A_2 - \\cdots]^{-1} B_2\\right]^{-1} B_1\\right]^{-1},
+        \\qquad A_{ii}(\\omega) = -\\frac{1}{\\pi}\\mathrm{Im}\\,G_{ii}(\\omega+i\\eta),
+        \\]
+
+        (for block size 1 the scalar continued fraction of Eq. (13)), and are evaluated through the eigenvalues
+        $\\theta_\\lambda$ and eigenvectors $U$ of the block tridiagonal matrix T:
+        $A_{ii}(\\omega)=\\sum_\\lambda |U_{i\\lambda}|^2 \\frac{\\eta/\\pi}{(\\omega-\\theta_\\lambda)^2+\\eta^2}$.
+
+        Parameters:
+            omega_array : energies (shape: (K,))
+            eta : Lorentzian broadening (float)
+            Ablocks, Bblocks : output of `LanczosBlock`
+            ritz : optional (theta, U) from `blockRitz`, to avoid diagonalizing T again
+
+        Returns:
+            A_diag : array of shape (K, p_0); column j is A_ii(omega) of the j-th start state
+        """
+        omega_array = np.asarray(omega_array, dtype=float)
+        p0 = Ablocks[0].shape[0]
+        theta, U = MCDE.blockRitz(Ablocks, Bblocks) if ritz is None else ritz
+        Wt = U[:p0] ** 2                                   # (p0, n_eig)
+        out = np.empty((omega_array.size, p0))
+        step = max(1, int(2e7 // max(1, theta.size)))
+        for c in range(0, omega_array.size, step):
+            w = omega_array[c:c + step]
+            L = (eta / np.pi) / ((w[None, :] - theta[:, None]) ** 2 + eta ** 2)
+            out[c:c + step] = (Wt @ L).T
+        return out
+
+    @staticmethod
+    def blockTridiagonal(Ablocks, Bblocks):
+        """
+        Assembles the (block) tridiagonal Lanczos matrix T from `LanczosBlock` output. With the Lanczos vectors
+        `lv` (rows), approximate eigenvectors of the effective Hamiltonian are lv.T @ t for eigenvectors t of T,
+        as in Eq. (14) of the MCDE paper; they can be used for peak assignment.
+        """
+        sizes = [A.shape[0] for A in Ablocks]
+        off = np.concatenate(([0], np.cumsum(sizes)))
+        T = np.zeros((off[-1], off[-1]))
+        for k, A in enumerate(Ablocks):
+            T[off[k]:off[k + 1], off[k]:off[k + 1]] = A
+            if k:
+                B = Bblocks[k]
+                T[off[k]:off[k + 1], off[k - 1]:off[k]] = B
+                T[off[k - 1]:off[k], off[k]:off[k + 1]] = B.T
+        return T
+
+    def spectralFunction(self,omega_array,eta,matrixFree=True,secondBorn=False,returnEigenvectors=False,returnHamiltonian=False,**kwargs):
+        """
+        One-particle spectral function $A(\\omega)=\\sum_i A_{ii}(\\omega)$ (Eqs. (11) and (13)) of the spin-adapted
+        effective Hamiltonian, and optionally the eigenvectors for peak assignment: the default way to compute a
+        spectrum.
+
+        By default the Hamiltonian is not built. The matrix-free operator (`spinAdaptedMCDEOperator`) supplies the
+        products H @ x; it is split into independent symmetry blocks (`MCDEOperator.couplingBlocks`), and each block
+        is treated by block Lanczos started from all its one-particle states (`LanczosSpectrum`, method "auto": block
+        Lanczos for blocks up to `blockMaxDim`=20000, chains above). With `returnEigenvectors=True` the eigenvalues
+        and eigenvectors follow from the Lanczos vectors (Eq. (14)); when the Krylov space is exhausted (default) they
+        are the exact eigenvectors of all states that couple to a one-particle state, in the format of
+        `getTopContributionsInEvec(eigen, evecs, ...)`, labelled by `self.nspace_spatials_MCDE`.
+        With `matrixFree=False` the stored sparse matrix is used instead (`spinAdaptedMCDESparse`, or
+        `spinAdaptedMCDESparseOrig` for second Born). The three-particle space is `self.nspace` (default:
+        `g03spaceSelection()`).
+
+        Parameters:
+            omega_array : energies (shape: (K,))
+            eta         : Lorentzian broadening (float)
+            matrixFree  : matrix-free operator (True, default) or stored matrix (False) (bool)
+            secondBorn  : second-Born instead of MCDE effective Hamiltonian (bool)
+            returnEigenvectors : also return eigenvalues and eigenvectors (block Lanczos) (bool)
+            returnHamiltonian : also return the operator or matrix that was used (bool)
+            **kwargs    : passed to `LanczosSpectrum`, e.g. returnDiagonal, ritzMinWeight (keep only eigenvectors
+                          with at least this one-particle weight, to save memory), ritzWindow, method, maxdim,
+                          detectSymmetry, blockMaxDim.
+
+        Returns:
+            A(omega_array) : array (omega, A) of shape (K, 2)
+            diagonal (if returnDiagonal) : dict {i: A_ii(omega_array)}
+            eigen, evecs (if returnEigenvectors) : eigenvalues (L,) and eigenvectors (M, L) as columns
+            H (if returnHamiltonian) : the operator or matrix
+        """
+        if getattr(self, "nspace", None) is None:
+            self.nspace = self.g03spaceSelection()
+        if matrixFree:
+            H = self.spinAdaptedMCDEOperator(secondBorn=secondBorn)
+        elif secondBorn:
+            # spinAdaptedMCDESparse ignores secondBorn; spinAdaptedMCDESparseOrig builds the second-Born matrix
+            mcde_flag = self.mcde
+            self.mcde = False
+            try:
+                H = self.spinAdaptedMCDESparseOrig(True)
+            finally:
+                self.mcde = mcde_flag
+        else:
+            H = self.spinAdaptedMCDESparse(False)
+        if returnEigenvectors:
+            kwargs.setdefault("method", "block")
+        result = self.LanczosSpectrum(H, self.nBas, omega_array, eta, returnEigenvectors=returnEigenvectors, **kwargs)
+        if returnHamiltonian:
+            return (result if isinstance(result, tuple) else (result,)) + (H,)
+        return result
+
+    def LanczosSpectrum(self,matrix,nbas,omega_array,eta,indices=None,weights=None,method="auto",convergenceTol=1e-8,checkEvery=100,orthogonalize=True,maxdim=None,blockMaxDim=20000,batchSize=None,memoryLimit=4e9,returnDiagonal=False,returnEigenvectors=False,ritzMinWeight=0.0,ritzWindow=None,detectSymmetry=True):
+        """
+        One-particle spectral function, Eq. (11) with each diagonal element from Eq. (13):
+
+        \\[
+        A(\\omega)=\\sum_{i} w_i\\, A_{ii}(\\omega),\\qquad A_{ii}(\\omega) = -\\frac{1}{\\pi}\\mathrm{Im}\\,G_{ii}(\\omega+i\\eta).
+        \\]
+
+        The states are first grouped by the connected components of the sparsity graph of `matrix` (states in
+        different components are never coupled), and every component is treated with its own, smaller matrix.
+        Basis states that cannot be reached from any of the start states are dropped.
+
+        method="auto" (default): "block" for coupled blocks of dimension <= `blockMaxDim`, "chains" for larger ones
+            and for a matrix-free operator (which has no sparsity pattern to split the space into blocks).
+        method="chains": one scalar Lanczos chain per start state |i>, evaluated with Eq. (13)
+            (`AA_Lanczos`). A chain stops after `self.iterations` steps, when its residual drops below
+            `self.lanczos_tol`, or - usually much earlier - when its spectrum on `omega_array` has converged to
+            `convergenceTol` (checked every `checkEvery` steps). `orthogonalize=False` (no reorthogonalization)
+            needs only O(M) memory per chain and is several times faster per step, but may need more steps.
+        method="block": one block Lanczos recursion per component, started from all its one-particle states at once
+            (`LanczosBlock`), run until the Krylov space is exhausted or `maxdim` vectors. Also gives the full
+            G_ij and approximate eigenvectors (see `blockTridiagonal`); memory O(K M) for K Lanczos vectors.
+        With converged recursions both give the same result as `AA_vectorized` from exact diagonalization.
+
+        Parameters:
+            matrix      : effective Hamiltonian, numpy array or `scipy.sparse` matrix (shape: (M,M))
+            nbas        : number of one-particle basis states (int)
+            omega_array : energies at which the spectrum is evaluated (shape: (K,))
+            eta         : Lorentzian broadening (float)
+            indices     : one-particle states i to include; default range(nbas) (sequence of int)
+            weights     : weight w_i of each state, default 1. With method="chains" one can pass one representative per
+                          set of symmetry-equivalent orbitals and its multiplicity (sequence of float)
+            method      : "auto", "chains" or "block" (str)
+            blockMaxDim : auto: largest component dimension treated with the block method; its Lanczos vectors
+                          need about 8*dim**2 bytes (int)
+            convergenceTol : chains: stop when two consecutive checks change A_ii by less than convergenceTol*max(A_ii)
+                          on omega_array; None disables the check (float)
+            checkEvery  : chains: steps between convergence checks (int)
+            orthogonalize : chains: full reorthogonalization (True) or none (False) (bool)
+            maxdim      : block: maximum number of Lanczos vectors per component, default: all (int)
+            batchSize   : chains: number of chains run in lockstep (one matrix-block product per step). Default: as
+                          many as fit in `memoryLimit` bytes of Lanczos vectors (all, without reorthogonalization) (int)
+            memoryLimit : chains: memory budget in bytes for the stored Lanczos vectors of a batch (float)
+            returnDiagonal : also return a dict {i: A_ii(omega)} (bool)
+            returnEigenvectors : block method only: also return eigenvalues and eigenvectors of the effective
+                          Hamiltonian obtained from the Lanczos vectors (Eq. (14)), in the full basis and in the format
+                          of `getTopContributionsInEvec(eigen, evecs, ...)` (eigenvectors as columns, sorted by energy).
+                          When the Krylov space is exhausted (the default, maxdim=None) they are the exact eigenvectors
+                          of every state that couples to a one-particle state. (bool)
+            ritzMinWeight : keep only eigenvectors with one-particle weight sum_i |c_i|^2 >= ritzMinWeight
+                          (states with smaller weight do not show up in the spectrum) (float)
+            ritzWindow  : keep only eigenvalues in this (emin, emax) range (tuple or None)
+            detectSymmetry : for the matrix-free `MCDEOperator`: split it into independent symmetry blocks
+                          (`MCDEOperator.couplingBlocks`) and treat each block separately. A stored matrix is always
+                          split by its sparsity pattern. (bool)
+
+        Returns:
+            A(omega_array) : array (omega, A) of shape (K, 2)
+            diagonal (optional) : dict {i: A_ii(omega_array)}
+            eigen, evecs (optional) : eigenvalues (L,) and eigenvectors (M, L) as columns
+        """
+        indices = list(range(nbas)) if indices is None else [int(i) for i in indices]
+        weights = np.ones(len(indices)) if weights is None else np.asarray(weights, dtype=float)
+        if len(weights) != len(indices):
+            raise ValueError("indices and weights must have the same length")
+        w_of = dict(zip(indices, weights))
+        omega_array = np.asarray(omega_array, dtype=float)
+        total = np.zeros(omega_array.shape)
+        diagonal = {}
+        eig_parts, vec_parts = [], []
+        H = MCDE._asFloat64(matrix)
+        if isinstance(H, MCDEOperator) and detectSymmetry:
+            components = [(st, [i for i in indices if i in set(orb.tolist())]) for st, orb in H.couplingBlocks()]
+            components = [(st, mem) for st, mem in components if mem]
+        elif isinstance(H, sp_linalg.LinearOperator):
+            components = [(np.arange(H.shape[0]), indices)]      # no stored sparsity pattern to split
+        else:
+            components = MCDE.connectedComponents(H, indices)
+        self.verbose2(f"{len(components)} coupled block(s) of sizes {[len(s) for s, _ in components]} "
+                      f"(full matrix: {H.shape[0]})")
+        for states, members in components:
+            if len(states) == H.shape[0]:
+                Hc = H
+            elif isinstance(H, MCDEOperator):
+                Hc = H.restrict(states)
+            else:
+                Hc = H[states][:, states]
+            local = np.searchsorted(states, members)
+            is_op = isinstance(Hc, sp_linalg.LinearOperator)
+            use = method if method != "auto" else ("block" if len(states) <= blockMaxDim or returnEigenvectors
+                                                   else "chains")
+            if returnEigenvectors and use != "block":
+                raise ValueError("returnEigenvectors needs method='block' (chains keep no Lanczos vectors)")
+            if use == "block":
+                if returnEigenvectors:
+                    Ab, Bb, lv = self.LanczosBlock(Hc, local, maxdim=maxdim, returnLanczosVectors=True)
+                else:
+                    Ab, Bb = self.LanczosBlock(Hc, local, maxdim=maxdim)
+                self.verbose2(f"block Lanczos: {len(members)} start states, {sum(a.shape[0] for a in Ab)} Lanczos "
+                              f"vectors in {len(Ab)} blocks (component dimension {len(states)})")
+                theta, U = MCDE.blockRitz(Ab, Bb)
+                Aii = MCDE.AA_BlockLanczos(omega_array, eta, Ab, Bb, ritz=(theta, U))
+                for col, i in enumerate(members):
+                    diagonal[i] = Aii[:, col]
+                if returnEigenvectors:
+                    p0 = Ab[0].shape[0]
+                    keep = (U[:p0] ** 2).sum(0) >= ritzMinWeight
+                    if ritzWindow is not None:
+                        keep &= (theta >= ritzWindow[0]) & (theta <= ritzWindow[1])
+                    vec = np.asarray(lv.T @ U[:, keep])              # (component dimension, L)
+                    full = np.zeros((H.shape[0], vec.shape[1]))
+                    full[states] = vec
+                    eig_parts.append(theta[keep])
+                    vec_parts.append(full)
+                    del lv, vec
+                del theta, U
+            elif use == "chains":
+                check = None if convergenceTol is None else (omega_array, eta, convergenceTol, int(checkEvery))
+                Mc = len(states)
+                if batchSize is not None:
+                    bs = int(batchSize)
+                elif orthogonalize:
+                    bs = int(memoryLimit // (8.0 * Mc * min(self.iterations, Mc)))
+                else:
+                    bs = len(members)
+                bs = max(1, min(bs, len(members)))
+                for c0 in range(0, len(members), bs):
+                    S0 = np.zeros((Mc, len(members[c0:c0 + bs])))
+                    S0[local[c0:c0 + bs], np.arange(S0.shape[1])] = 1.0
+                    res = MCDE._lanczosChainsBatched(Hc, S0, self.iterations, self.lanczos_tol,
+                                                     reorthogonalize=orthogonalize, check=check)
+                    for i, (a, b, conv) in zip(members[c0:c0 + bs], res):
+                        self.verbose3(f"chain for state {i}: {len(a)} steps")
+                        if not conv:
+                            warnings.warn(f"Lanczos chain for state {i} reached self.iterations = {self.iterations} "
+                                          f"before its spectrum converged to {convergenceTol}; increase self.iterations.")
+                        diagonal[i] = MCDE.AA_Lanczos(omega_array, eta, a, b)[:, 1]
+            else:
+                raise ValueError("method must be 'auto', 'block' or 'chains'")
+            for i in members:
+                total += w_of[i] * diagonal[i]
+        self.timed("Lanczos spectrum", 2)
+        result = np.column_stack((omega_array, total))
+        out = (result,)
+        if returnDiagonal:
+            out += (diagonal,)
+        if returnEigenvectors:
+            eigen = np.concatenate(eig_parts) if eig_parts else np.zeros(0)
+            order = np.argsort(eigen, kind="stable")
+            evecs = np.concatenate(vec_parts, axis=1)[:, order] if vec_parts else np.zeros((H.shape[0], 0))
+            out += (eigen[order], evecs)
+        return out[0] if len(out) == 1 else out
+
+    def LanczosAlgorithm(self,matrix,nbas,start=None):
         """
         Compute the Haydock-Lanczos algorithm for an effective Hamiltonian `matrix` up to `self.iterations`.
-        The Lanczos algorithm starts from an initial three-particle guess vector $\psi_0$, which has 1 for the one-particle coefficients (up to `nbas`), and 
-        0 for the three-particle coefficients. $\psi_0$ is multiplied with the effective Hamiltonian $H$ (`matrix`) to generate an approximate vector $\psi_1$.
+        The Lanczos algorithm starts from the vector $\psi_0$ selected by `start` (see `lanczosStartVector`); it has zero
+        three-particle coefficients. The resulting continued fraction is the single diagonal element
+        $\langle\psi_0|G(z)|\psi_0\rangle$. For the one-particle spectral function $A=\sum_i A_{ii}$ use `LanczosSpectrum`,
+        which runs one chain per start vector $|i\rangle$. $\psi_0$ is multiplied with the effective Hamiltonian $H$ (`matrix`) to generate an approximate vector $\psi_1$.
         From $\psi_0$ and $\psi_1$ Lanczos coefficients $a,b$ are won. Then, the algorithm is repeated iteratively,
         with $\psi_{i+1}=H\psi_{i}$, until either `self.iterations` iterations are done, or the norm of $\psi_{i+1}$ is smaller
         than `self.lanczos_tol`, in which case an invariant subspace of $H$ has been probed.
@@ -3986,6 +4833,9 @@ class MCDE():
             matrix : effective Hamiltonian as a numpy array (shape: (M,M))
             nbas       : number of one-particle basis states. For the full effective Hamiltonian it is twice the number of restricted Hartree-Fock spatial orbitals. For the spin-adapted
             Hamiltonian it is the number of restricted Hartree-Fock spatial orbitals. (int)
+            start : start vector. An int i gives the unit vector |i> (one-particle state i, yields A_ii);
+            an array of length `nbas` or M gives that (normalized) vector; None gives the legacy uniform vector
+            over all one-particle states, which yields N^-1 sum_ij G_ij and NOT the spectral function. (int, array or None)
 
         Returns:
             a       : array of diagonal terms [a1, a2, ..., an] of the Lanczos tridiagonal matrix (length n)
@@ -3998,9 +4848,7 @@ class MCDE():
         lanczosBasis = np.zeros((self.iterations, len(matrix)))
         
         # Start vector
-        s0 = np.zeros(len(matrix))
-        s0[:nbas] = 1
-        s0 /= np.linalg.norm(s0)
+        s0 = self.lanczosStartVector(len(matrix), nbas, start)
         lanczosBasis[0] = s0
         
         # First step
@@ -4008,6 +4856,10 @@ class MCDE():
         acoeff[0] = np.dot(s0, w)
         w -= acoeff[0] * s0
         bcoeff[1] = np.linalg.norm(w)
+        if bcoeff[1] < self.lanczos_tol:
+            # s0 is an eigenvector of the matrix (e.g. an uncoupled orbital): A_ii is a single pole at a0
+            self.verbose2("Breakdown at step 0")
+            return self._lanczosEarlyReturn(acoeff, bcoeff, lanczosBasis, locals().get('returnLanczosVectors', False))
         lanczosBasis[1] = w / bcoeff[1]
         
         # Main loop
@@ -4038,11 +4890,13 @@ class MCDE():
         
         return acoeff,bcoeff
     
-    def LanczosAlgorithmSparse0(self,matrix,nbas):
+    def LanczosAlgorithmSparse0(self,matrix,nbas,start=None):
         """
         Compute the Haydock-Lanczos algorithm for a sparse effective Hamiltonian `matrix` up to `self.iterations`.
-        The Lanczos algorithm starts from an initial three-particle guess vector $\psi_0$, which has 1 for the one-particle coefficients (up to `nbas`), and 
-        0 for the three-particle coefficients. $\psi_0$ is multiplied with the effective Hamiltonian $H$ (`matrix`) to generate an approximate vector $\psi_1$.
+        The Lanczos algorithm starts from the vector $\psi_0$ selected by `start` (see `lanczosStartVector`); it has zero
+        three-particle coefficients. The resulting continued fraction is the single diagonal element
+        $\langle\psi_0|G(z)|\psi_0\rangle$. For the one-particle spectral function $A=\sum_i A_{ii}$ use `LanczosSpectrum`,
+        which runs one chain per start vector $|i\rangle$. $\psi_0$ is multiplied with the effective Hamiltonian $H$ (`matrix`) to generate an approximate vector $\psi_1$.
         From $\psi_0$ and $\psi_1$ Lanczos coefficients $a,b$ are won. Then, the algorithm is repeated iteratively,
         with $\psi_{i+1}=H\psi_{i}$, until either `self.iterations` iterations are done, or the norm of $\psi_{i+1}$ is smaller
         than `self.lanczos_tol`, in which case an invariant subspace of $H$ has been probed.
@@ -4052,6 +4906,9 @@ class MCDE():
             matrix : effective Hamiltonian as a `scipy.sparse` csr matrix (shape: (M,M))
             nbas       : number of one-particle basis states. For the full effective Hamiltonian it is twice the number of restricted Hartree-Fock spatial orbitals. For the spin-adapted
             Hamiltonian it is the number of restricted Hartree-Fock spatial orbitals. (int)
+            start : start vector. An int i gives the unit vector |i> (one-particle state i, yields A_ii);
+            an array of length `nbas` or M gives that (normalized) vector; None gives the legacy uniform vector
+            over all one-particle states, which yields N^-1 sum_ij G_ij and NOT the spectral function. (int, array or None)
 
         Returns:
             a       : array of diagonal terms [a1, a2, ..., an] of the Lanczos tridiagonal matrix (length n)
@@ -4066,9 +4923,7 @@ class MCDE():
         lanczosBasis = np.zeros((self.iterations, matrix_length))
         
         # Start vector
-        s0 = np.zeros(matrix_length)
-        s0[:nbas] = 1
-        s0 /= np.linalg.norm(s0)
+        s0 = self.lanczosStartVector(matrix_length, nbas, start)
         lanczosBasis[0] = s0
         
         # First step
@@ -4076,6 +4931,10 @@ class MCDE():
         acoeff[0] = np.dot(s0, w)
         w -= acoeff[0] * s0
         bcoeff[1] = np.linalg.norm(w)
+        if bcoeff[1] < self.lanczos_tol:
+            # s0 is an eigenvector of the matrix (e.g. an uncoupled orbital): A_ii is a single pole at a0
+            self.verbose2("Breakdown at step 0")
+            return self._lanczosEarlyReturn(acoeff, bcoeff, lanczosBasis, locals().get('returnLanczosVectors', False))
         lanczosBasis[1] = w / bcoeff[1]
         
         # Main loop
@@ -4110,164 +4969,66 @@ class MCDE():
     
     
     
-    def LanczosAlgorithmSparse(self,matrix,nbas,returnLanczosVectors=False):
+    def LanczosAlgorithmSparse(self,matrix,nbas,returnLanczosVectors=False,start=None):
         """
         Compute the Haydock-Lanczos algorithm for a sparse effective Hamiltonian `matrix` up to `self.iterations`.
-        The Lanczos algorithm starts from an initial three-particle guess vector $\psi_0$, which has 1 for the one-particle coefficients (up to `nbas`), and 
-        0 for the three-particle coefficients. $\psi_0$ is multiplied with the effective Hamiltonian $H$ (`matrix`) to generate an approximate vector $\psi_1$.
-        From $\psi_0$ and $\psi_1$ Lanczos coefficients $a,b$ are won. Then, the algorithm is repeated iteratively,
-        with $\psi_{i+1}=H\psi_{i}$, until either `self.iterations` iterations are done, or the norm of $\psi_{i+1}$ is smaller
-        than `self.lanczos_tol`, in which case an invariant subspace of $H$ has been probed.
-        For each iteration step, a full Gram-Schmidt reorthogonalization of the Lanczos vectors $\psi_0,...,\psi_{i+1}$ is performed
- 
+        The chain starts from the vector $\\psi_0$ selected by `start` (see `lanczosStartVector`); it has zero
+        three-particle coefficients. The resulting continued fraction is the single diagonal element
+        $\\langle\\psi_0|G(z)|\\psi_0\\rangle$. For the one-particle spectral function $A=\\sum_i A_{ii}$ use `LanczosSpectrum`.
+        The chain stops after `self.iterations` steps or when the norm of the Lanczos residual is smaller than
+        `self.lanczos_tol` (an invariant subspace has been found). Full reorthogonalization (classical Gram-Schmidt, applied twice).
+
         Parameters:
-            matrix : effective Hamiltonian as a `scipy.sparse` csr matrix (shape: (M,M))
+            matrix : effective Hamiltonian as a `scipy.sparse` matrix or numpy array (shape: (M,M))
             nbas       : number of one-particle basis states. For the full effective Hamiltonian it is twice the number of restricted Hartree-Fock spatial orbitals. For the spin-adapted
             Hamiltonian it is the number of restricted Hartree-Fock spatial orbitals. (int)
             returnLanczosVectors : True if you want to return the Lanczos vectors of the Krylov Basis. (Bool)
+            start : start vector. An int i gives the unit vector |i> (one-particle state i, yields A_ii);
+            an array of length `nbas` or M gives that (normalized) vector; None gives the legacy uniform vector
+            over all one-particle states, which yields N^-1 sum_ij G_ij and NOT the spectral function. (int, array or None)
 
         Returns:
-            a       : array of diagonal terms [a1, a2, ..., an] of the Lanczos tridiagonal matrix (length n)
-            b       : array of off-diagonal terms [b1, b2, ..., bn] of the Lanczos tridiagonal matrix. (length n)
-            lv (optional) : if returnLanczosVectors is True, returns an array of row Lanczos vectors (length (n,M))
+            a       : array of diagonal terms [a0, a1, ..., an] of the Lanczos tridiagonal matrix (length n)
+            b       : array of off-diagonal terms [b0, b1, ..., bn] of the Lanczos tridiagonal matrix, b0 = 0 is unused (length n)
+            lv (optional) : if returnLanczosVectors is True, returns an array of row Lanczos vectors (shape (n,M))
         """
         self.verbose1("Starting Lanczos Algorithm")
-        
-        matrix_length=matrix.shape[0]
-        
-        acoeff = np.zeros(self.iterations)
-        bcoeff = np.zeros(self.iterations)  # will ignore bcoeff[0]
-        lanczosBasis = np.zeros((self.iterations, matrix_length))
-        
-        # Start vector
-        s0 = np.zeros(matrix_length)
-        s0[:nbas] = 1
-        s0 /= np.linalg.norm(s0)
-        lanczosBasis[0] = s0
-        
-        # First step
-        w = matrix @ s0
-        acoeff[0] = np.dot(s0, w)
-        w -= acoeff[0] * s0
-        bcoeff[1] = np.linalg.norm(w)
-        lanczosBasis[1] = w / bcoeff[1]
-        
-        # Main loop
-        final_index = self.iterations - 1
-        for i in range(1, self.iterations - 1):
-            v_prev = lanczosBasis[i - 1]
-            v_curr = lanczosBasis[i]
-            w = matrix @ v_curr
-            acoeff[i] = np.dot(v_curr, w)
-            w -= acoeff[i] * v_curr + bcoeff[i] * v_prev
-        
-            # Optional: reorthogonalize w to all previous basis vectors
-            # for j in range(i):
-            #     w -= np.dot(lanczosBasis[j], w) * lanczosBasis[j]
-        
-            # FULL REORTHOGONALIZATION
-            for j in range(i + 1):
-                w -= np.dot(lanczosBasis[j], w) * lanczosBasis[j]
-        
-            b = np.linalg.norm(w)
-            # bcoeff[i + 1] = np.linalg.norm(w)
-            if b < self.lanczos_tol:
-                self.verbose2("Breakdown at step "+ str(i))
-                final_index=i
-                break
-            lanczosBasis[i + 1] = w / b
-            bcoeff[i+1]=b
-            final_index = i+1
-        self.w=lanczosBasis
-        
-        acoeff[final_index] = lanczosBasis[final_index] @ matrix @ lanczosBasis[final_index].T
-
-        
+        H = MCDE._asFloat64(matrix)
+        s0 = self.lanczosStartVector(H.shape[0], nbas, start)
+        a, b, V = MCDE._lanczosChain(H, s0, self.iterations, self.lanczos_tol, reorthogonalize=True, store=True)
+        if len(a) < self.iterations:
+            self.verbose2("Breakdown at step " + str(len(a) - 1))
+        self.w = V
         self.timed("Lanczos Algorithm", 2)
-        
         if returnLanczosVectors:
-            return acoeff[:final_index+1], bcoeff[:final_index+1], lanczosBasis 
-        return acoeff[:final_index+1], bcoeff[:final_index+1]
-    
-    def LanczosAlgorithmSparseNoOrth(self,matrix,nbas,returnLanczosVectors=False):
+            return a, b, V
+        return a, b
+
+    def LanczosAlgorithmSparseNoOrth(self,matrix,nbas,returnLanczosVectors=False,start=None):
         """
-        Compute the Haydock-Lanczos algorithm for a sparse effective Hamiltonian up to `self.iterations`.
-        No Gram-Schmidt reorthogonalization is applied.
-        The Lanczos algorithm starts from an initial three-particle guess vector $\psi_0$, which has 1 for the one-particle coefficients (up to `nbas`), and 
-        0 for the three-particle coefficients. $\psi_0$ is multiplied with the effective Hamiltonian $H$ (`matrix`) to generate an approximate vector $\psi_1$.
-        From $\psi_0$ and $\psi_1$ Lanczos coefficients $a,b$ are won. Then, the algorithm is repeated iteratively,
-        with $\psi_{i+1}=H\psi_{i}$, until either `self.iterations` iterations are done, or the norm of $\psi_{i+1}$ is smaller
-        than `self.lanczos_tol`, in which case an invariant subspace of $H$ has been probed.
- 
+        Haydock-Lanczos chain as `LanczosAlgorithmSparse`, but without reorthogonalization (memory O(M) unless the
+        Lanczos vectors are requested). In finite precision the Lanczos vectors lose orthogonality, which produces
+        spurious copies of converged poles; the continued fraction is nevertheless usually accurate for broadened spectra.
+        Check against `LanczosAlgorithmSparse` before relying on it.
+
         Parameters:
-            matrix : effective Hamiltonian as a `scipy.sparse` csr matrix (shape: (M,M))
-            nbas       : number of one-particle basis states. For the full effective Hamiltonian it is twice the number of restricted Hartree-Fock spatial orbitals. For the spin-adapted
-            Hamiltonian it is the number of restricted Hartree-Fock spatial orbitals. (int)
-            returnLanczosVectors : True if you want to return the Lanczos vectors of the Krylov Basis. (Bool)
+            matrix, nbas, returnLanczosVectors, start : as in `LanczosAlgorithmSparse`
 
         Returns:
-            a       : array of diagonal terms [a1, a2, ..., an] of the Lanczos tridiagonal matrix (length n)
-            b       : array of off-diagonal terms [b1, b2, ..., bn] of the Lanczos tridiagonal matrix. (length n)
-            lv (optional) : if returnLanczosVectors is True, returns an array of row Lanczos vectors (length (n,M))
-            
-        Notes:
-            No orthogonalization is performed.
+            a, b (, lv) : as in `LanczosAlgorithmSparse`
         """
-        self.verbose1("Starting Lanczos Algorithm")
-        
-        matrix_length=matrix.shape[0]
-        
-        acoeff = np.zeros(self.iterations)
-        bcoeff = np.zeros(self.iterations)  # will ignore bcoeff[0]
-        lanczosBasis = np.zeros((self.iterations, matrix_length))
-        
-        # Start vector
-        s0 = np.zeros(matrix_length)
-        s0[:nbas] = 1
-        s0 /= np.linalg.norm(s0)
-        lanczosBasis[0] = s0
-        
-        # First step
-        w = matrix @ s0
-        acoeff[0] = np.dot(s0, w)
-        w -= acoeff[0] * s0
-        bcoeff[1] = np.linalg.norm(w)
-        lanczosBasis[1] = w / bcoeff[1]
-        
-        # Main loop
-        final_index = self.iterations - 1
-        for i in range(1, self.iterations - 1):
-            v_prev = lanczosBasis[i - 1]
-            v_curr = lanczosBasis[i]
-            w = matrix @ v_curr
-            acoeff[i] = np.dot(v_curr, w)
-            w -= acoeff[i] * v_curr + bcoeff[i] * v_prev
-        
-            # Optional: reorthogonalize w to all previous basis vectors
-            # for j in range(i):
-            #     w -= np.dot(lanczosBasis[j], w) * lanczosBasis[j]
-        
-            
-        
-            b = np.linalg.norm(w)
-            # bcoeff[i + 1] = np.linalg.norm(w)
-            if b < self.lanczos_tol:
-                self.verbose2("Breakdown at step "+ str(i))
-                final_index=i
-                break
-            lanczosBasis[i + 1] = w / b
-            bcoeff[i+1]=b
-            final_index = i+1
-        self.w=lanczosBasis
-        
-        acoeff[final_index] = lanczosBasis[final_index] @ matrix @ lanczosBasis[final_index].T
-
-        
+        self.verbose1("Starting Lanczos Algorithm (no reorthogonalization)")
+        H = MCDE._asFloat64(matrix)
+        s0 = self.lanczosStartVector(H.shape[0], nbas, start)
+        a, b, V = MCDE._lanczosChain(H, s0, self.iterations, self.lanczos_tol, reorthogonalize=False,
+                                     store=returnLanczosVectors)
+        if V is not None:
+            self.w = V
         self.timed("Lanczos Algorithm", 2)
-        
         if returnLanczosVectors:
-            return acoeff[:final_index+1], bcoeff[:final_index+1], lanczosBasis 
-        return acoeff[:final_index+1], bcoeff[:final_index+1]
+            return a, b, V
+        return a, b
+
 #%% plotting
     @staticmethod
     def AA_vectorized(omega_array, eta, eig31, evec31, nBas):
@@ -4332,7 +5093,7 @@ class MCDE():
         The spectrum formula used is:
             
         \[
-        A(z) = -\\pi , \\mathrm{Im}[ z - a_0 - \\cfrac{b_1^2}{z - a_1 - \\cfrac{b_2^2}{z - a_2 - \\cdots}} ]^{-1}
+        A(z) = -\\frac{1}{\\pi} \\mathrm{Im}[ z - a_0 - \\cfrac{b_1^2}{z - a_1 - \\cfrac{b_2^2}{z - a_2 - \\cdots}} ]^{-1}
         \]
         
         Parameters:
@@ -4352,7 +5113,7 @@ class MCDE():
 
         for i in reversed(range(len(b))):
             result = z_array - a[i] - b[i]**2 / result
-        result = np.column_stack((z_array.real, -np.pi*(1/result).imag))
+        result = np.column_stack((z_array.real, -(1/result).imag/np.pi))
         return result
     
     @staticmethod
@@ -4486,10 +5247,13 @@ class MCDE():
         
         Notes
         -----
-        Only the ``topN`` largest contributions of each eigenvector are retained
-        before grouping and normalization. Consequently, the returned weights
+        The squared amplitudes are first summed over all eigenvectors of a
+        (degenerate) level, which makes the result independent of the choice of
+        eigenvectors within the level; then the ``topN`` largest summed
+        contributions are retained and normalized. Consequently, the returned weights
         represent the relative importance of the dominant basis states rather than
-        the complete decomposition of the eigenvector.
+        the complete decomposition of the eigenvector. Equal weights are ordered by
+        basis index.
         
         Degeneracies are identified by rounding eigenenergies to
         ``roundingLevel`` decimal places.
@@ -4509,47 +5273,21 @@ class MCDE():
     
         # Dictionary: rounded_energy → list of contribution dicts
         # Each dict: { index : magnitude }
-        grouped = defaultdict(list)
-    
+        # Group eigenvectors by rounded energy, sum |c_i|^2 over all eigenvectors of a (degenerate) level, and only
+        # then keep the topN largest contributions. The summed weights are the diagonal of the projector onto the
+        # level and do not depend on which eigenvectors the eigensolver returns within a degenerate level;
+        # truncating every eigenvector before summing did. Weights equal to 1e-10 are ordered by basis index.
+        levels = defaultdict(list)
         for i in range(MINVEC, MAXVEC):
-    
-            eigval = eigen[i]
-            evec = evecs0[i]
-    
-            # 1. Take probabilities |c|² for the eigenvector
-            probs = np.abs(evec) ** 2
-    
-            # 2. Put (prob, index) pairs and take the top N
-            pairs = list(zip(probs, range(len(probs))))
-            pairs.sort(reverse=True, key=lambda x: x[0])
-            top = pairs[:topN]
-    
-            # 3. Build structure: [eigval, (prob1, idx1), ...]
-            rounded_energy = round(float(eigval), roundingLevel)  # rounding level adjustable
-    
-            # 4. Store this eigenvector's contributions
-            contrib_dict = {idx: prob for prob, idx in top}
-            grouped[rounded_energy].append(contrib_dict)
-    
-        # 5. Sum + normalize contributions for each degenerate energy
+            levels[round(float(eigen[i]), roundingLevel)].append(i)
         result = {}
-    
-        for energy, contrib_list in grouped.items():
-            combined = defaultdict(float)
-    
-            # Sum contributions of all eigenvectors belonging to this energy
-            for contrib in contrib_list:
-                for idx, mag in contrib.items():
-                    combined[idx] += mag
-    
-            # Normalize
-            norm = sum(combined.values())
-            if norm > 0:
-                for k in combined:
-                    combined[k] /= norm
-    
-            result[energy] = dict(combined)
-        
+        for energy, members in levels.items():
+            probs = (np.abs(evecs0[members]) ** 2).sum(axis=0)
+            order = np.lexsort((np.arange(probs.size), -np.round(probs, 10)))   # ties (to 1e-10): by index
+            top = order[:topN]
+            norm = probs[top].sum()
+            result[energy] = {int(idx): (probs[idx] / norm if norm > 0 else probs[idx]) for idx in top}
+
         if ao_labels is not None:
             if not secondBorn:
                 for energy in result:
@@ -4643,8 +5381,10 @@ class MCDE():
         associated with a given energy depends on both the number of grouped
         eigenvectors and the retained contributions.
         
-        If `topN <= 0`, all basis-state contributions are retained before
-        grouping.
+        The squared amplitudes are summed over all eigenvectors of a level before the
+        `topN` largest are kept, so the result does not depend on the choice of
+        eigenvectors within a degenerate level. If `topN <= 0`, all contributions are
+        retained.
         """
 
         if secondBorn==None:
@@ -4661,51 +5401,17 @@ class MCDE():
    
         # Dictionary: rounded_energy → list of contribution dicts
         # Each dict: { index : magnitude }
-        grouped = defaultdict(list)
-    
+        # Sum |c_i|^2 over all eigenvectors of a (degenerate) level first, then keep the topN (see
+        # getTopContributionsInEvec); ties are broken by basis index.
+        levels = defaultdict(list)
         for i in range(MINVEC, MAXVEC):
-             eigval = eigen[i]
-             evec = evecs0[i]
-     
-             # 1. Take probabilities |c|² for the eigenvector
-             probs = np.abs(evec) ** 2
-             
-             # 2. Put (prob, index) pairs and take the top N
-             pairs = list(zip(probs, range(len(probs))))
-             pairs.sort(reverse=True, key=lambda x: x[0])
-             top=pairs[:topN] if topN>0 else pairs[:]
-             
-             # 3. Build structure: [eigval, (prob1, idx1), ...]
-             rounded_energy = round(float(eigval), roundingLevel)  # rounding level adjustable
-             # rounded_energy = eigval  # rounding level adjustable
-     
-             # 4. Store this eigenvector's contributions
-             contrib_dict = {idx: prob for prob, idx in top}
-             grouped[rounded_energy].append(contrib_dict)
-             
-     
-        # 5. Sum + normalize contributions for each degenerate energy
+            levels[round(float(eigen[i]), roundingLevel)].append(i)
         result = {}
-     
-        for energy, contrib_list in grouped.items():
-            combined = defaultdict(float)
-    
-            # Sum contributions of all eigenvectors belonging to this energy
-            for contrib in contrib_list:
-                for idx, mag in contrib.items():
-                    combined[idx] += mag
-    
-            # Normalize
-            # norm = sum(combined.values())
-            # if norm > 0:
-            #     for k in combined:
-            #         combined[k] /= norm
-            sorted_items = sorted(
-                combined.items(),
-                key=lambda x: x[1],
-                reverse=True
-            )
-            
+        for energy, members in levels.items():
+            probs = (np.abs(evecs0[members]) ** 2).sum(axis=0)
+            order = np.lexsort((np.arange(probs.size), -np.round(probs, 10)))   # ties (to 1e-10): by index
+            top = order[:topN] if topN > 0 else order
+            sorted_items = [(int(idx), probs[idx]) for idx in top]
             result[energy] = [
                 (self.nspace_spatials_MCDE.returnNumLabels(idx), val)
                 for idx, val in sorted_items
